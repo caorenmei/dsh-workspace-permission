@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "工作区权限",
+    "description": "读取工作区 .dsh/permission.json（Claude Code 风格 allow/deny/ask/additionalDirectories）。allow 命令规则在 approval=ask 时自动批准沙箱提权重试（先跑沙箱，不改写参数）；additionalDirectories 在 workspace-write 下授予额外目录写权限（Windows 默认含子进程 ACL，仅支持 ${USERPROFILE}）。用 /workspace-permission validate 校验格式、/workspace-permission 查状态。read-only 不授目录写权限，never 不批提权；Windows ACL 含 Low 标签且撤销不完全还原原 DACL。停用会注销并撤销本插件的目录授权。"
+  }
+}

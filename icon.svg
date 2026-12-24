@@ -1,0 +1,16 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="wp-shield" x1="16" y1="5.5" x2="16" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7AC2FF" />
+      <stop offset="1" stop-color="#4A65E8" />
+    </linearGradient>
+    <linearGradient id="wp-badge" x1="21" y1="20" x2="29" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#62D6D0" />
+      <stop offset="1" stop-color="#159A9C" />
+    </linearGradient>
+  </defs>
+  <path d="M16 5.6L26.2 9.1V16.6C26.2 22.3 22.4 27.1 16 29.4C9.6 27.1 5.8 22.3 5.8 16.6V9.1L16 5.6Z" fill="url(#wp-shield)" fill-opacity="0.92" />
+  <path d="M10.5 15.6L13.8 18.9L20.1 12.6" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" opacity="0.95" />
+  <circle cx="24.8" cy="25" r="5.8" fill="url(#wp-badge)" stroke="#FFFFFF" stroke-opacity="0.9" stroke-width="1" />
+  <path d="M24.8 22.4V27.6M22.2 25H27.4" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" />
+</svg>

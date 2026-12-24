@@ -1,0 +1,6 @@
+# Workspace .dsh/permission.json sandbox permission plugin.
+
+- insert:
+    - id: workspace-permission
+      name: '@caorenmei/dsh-workspace-permission'
+      config: {}
