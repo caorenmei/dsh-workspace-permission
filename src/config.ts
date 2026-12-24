@@ -1,7 +1,6 @@
 import type { LoggerLike } from './types.js'
 
 export interface Options {
-  createIfMissing: boolean
   windowsAclGrants: boolean
   bashMatchesPwsh: boolean
   watchIntervalMs: number
@@ -10,7 +9,6 @@ export interface Options {
 }
 
 export const DEFAULT_OPTIONS: Options = {
-  createIfMissing: true,
   windowsAclGrants: true,
   bashMatchesPwsh: true,
   watchIntervalMs: 800,
@@ -59,7 +57,6 @@ export function resolveOptions(raw: unknown, logger?: LoggerLike): Options {
     logger?.warn('[workspace-permission] plugin config must be an object; falling back to defaults')
   }
   return {
-    createIfMissing: readBoolean(source, 'createIfMissing', DEFAULT_OPTIONS.createIfMissing, logger),
     windowsAclGrants: readBoolean(source, 'windowsAclGrants', DEFAULT_OPTIONS.windowsAclGrants, logger),
     bashMatchesPwsh: readBoolean(source, 'bashMatchesPwsh', DEFAULT_OPTIONS.bashMatchesPwsh, logger),
     watchIntervalMs: readBoundedNumber(

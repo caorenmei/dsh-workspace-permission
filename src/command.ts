@@ -42,7 +42,7 @@ function sourceLabel(source: string): string {
     case 'file':
       return '已加载 permission.json（文件监听热更新已启用）'
     case 'missing':
-      return '文件不存在，当前无规则生效（会话首次启动可自动生成安全模板）'
+      return '文件不存在，当前无规则生效（插件不会自动创建文件；文件工具修改或新建 permission.json 会请求用户确认，格式示例可运行 /workspace-permission validate 查看）'
     case 'invalid':
       return '文件级格式错误（JSON 语法/根节点/大小），当前按空规则运行'
     case 'last-good':

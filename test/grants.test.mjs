@@ -37,7 +37,7 @@ function makeHarness(t, { windowsAclGrants = false, aclPlatform = process.platfo
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
   const logger = createFakeLogger()
-  const options = resolveOptions({ windowsAclGrants, createIfMissing: true, watchIntervalMs: 5000 })
+  const options = resolveOptions({ windowsAclGrants, watchIntervalMs: 5000 })
   const store = new PermissionStore({
     bashMatchesPwsh: true,
     watchIntervalMs: 5000,
@@ -114,12 +114,22 @@ function makeHarness(t, { windowsAclGrants = false, aclPlatform = process.platfo
   }
 }
 
-test('GrantCoordinator creates starter template once, manages additionalDirectories and releaseSession cleanup', async t => {
+test('GrantCoordinator never creates missing permission file/dirs, then manages additionalDirectories and releaseSession cleanup', async t => {
   const h = makeHarness(t, { windowsAclGrants: false })
 
-  await h.grants.syncForAgent(h.agent, { allowCreateTemplate: true, forceReload: true })
+  // Initially no .dsh dir and no permission.json: sync must NOT create anything on disk.
+  assert.equal(fs.existsSync(path.join(h.ws, '.dsh')), false)
+  await h.grants.syncForAgent(h.agent, { forceReload: true })
   const permFile = h.grants.permissionFileForRoot(h.ws)
-  assert.equal(fs.existsSync(permFile), true)
+  assert.equal(fs.existsSync(permFile), false)
+  assert.equal(fs.existsSync(path.join(h.ws, '.dsh')), false)
+  h.grants.recheckMissing(h.agent)
+  assert.equal(fs.existsSync(path.join(h.ws, '.dsh')), false)
+
+  // Now fixture writes permission.json explicitly on disk.
+  fs.mkdirSync(path.dirname(permFile), { recursive: true })
+  fs.writeFileSync(permFile, '{"permissions":{}}', 'utf8')
+  await h.grants.syncForAgent(h.agent, { forceReload: true })
   assert.equal(h.store.activeWatcherCount(), 1)
 
   // Modify template on disk with inside-workspace, missing and valid external dirs, and a placeholder error dir.
@@ -139,7 +149,7 @@ test('GrantCoordinator creates starter template once, manages additionalDirector
     }),
     'utf8',
   )
-  await h.grants.syncForAgent(h.agent, { allowCreateTemplate: true, forceReload: true })
+  await h.grants.syncForAgent(h.agent, { forceReload: true })
 
   const state = h.grants.getSessionState(h.session)
   assert.equal(state.permissionFile, permFile)
@@ -158,7 +168,7 @@ test('GrantCoordinator creates starter template once, manages additionalDirector
 
   const extPhys = fs.realpathSync.native(externalDir)
   assert.deepEqual(h.regDirs, [extPhys])
-  // Template was NOT overwritten by allowCreateTemplate on second sync.
+  // Explicitly written rules were preserved by second sync.
   assert.deepEqual(h.store.getRulesSync(permFile, h.ws).rawValid.allow, ['Bash(ls:*)'])
 
   // recheckMissing picks up the directory once it appears on disk.

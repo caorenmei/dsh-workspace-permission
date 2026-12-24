@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Workspace permissions",
-    "description": "Reads <workspace>/.dsh/permission.json (Claude Code-style allow/deny/ask/additionalDirectories). Bash/Pwsh allow rules auto-approve sandbox_permissions escalation retries when approval=ask (sandboxed first; no argument rewriting); additionalDirectories grant extra writes in workspace-write (Windows process ACL included by default; only ${USERPROFILE} placeholder). Check with /workspace-permission validate, view status with /workspace-permission. read-only grants no writes and never rejects escalations. Disabling revokes this plugin's grants."
+    "description": "Reads <workspace>/.dsh/permission.json (Claude Code-style allow/deny/ask/additionalDirectories). Never auto-creates permission.json; creating or modifying it via file tools always prompts the user (not bypassed by allow; rejected when approval=never). Bash/Pwsh allow rules auto-approve sandbox_permissions escalation retries when approval=ask (sandboxed first; no argument rewriting); additionalDirectories grant extra writes in workspace-write (Windows process ACL included by default; only ${USERPROFILE} placeholder). Check with /workspace-permission validate, view status with /workspace-permission. read-only grants no writes. Disabling revokes this plugin's grants."
   }
 }

@@ -313,7 +313,6 @@ test('formatValidationReport formats success, errors and notFound cleanly', () =
 
 test('resolveOptions defaults, overrides and invalid-value fallback with warnings', () => {
   assert.deepEqual(DEFAULT_OPTIONS, {
-    createIfMissing: true,
     windowsAclGrants: true,
     bashMatchesPwsh: true,
     watchIntervalMs: 800,
@@ -328,7 +327,6 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
 
   const invalidTypes = resolveOptions(
     {
-      createIfMissing: 'yes',
       windowsAclGrants: 0,
       bashMatchesPwsh: null,
       watchIntervalMs: 'fast',
@@ -338,7 +336,7 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     logger,
   )
   assert.deepEqual(invalidTypes, DEFAULT_OPTIONS)
-  assert.equal(warnings.length, 6)
+  assert.equal(warnings.length, 5)
 
   warnings.length = 0
   assert.deepEqual(resolveOptions('not an object', logger), DEFAULT_OPTIONS)
@@ -352,7 +350,6 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
   warnings.length = 0
   const overrides = resolveOptions(
     {
-      createIfMissing: false,
       windowsAclGrants: false,
       bashMatchesPwsh: false,
       watchIntervalMs: 1200,
@@ -362,7 +359,6 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     logger,
   )
   assert.deepEqual(overrides, {
-    createIfMissing: false,
     windowsAclGrants: false,
     bashMatchesPwsh: false,
     watchIntervalMs: 1200,

@@ -460,6 +460,33 @@ export function findDenyOrAsk(
 }
 
 /**
+ * True iff this tool call modifies (creates/edits/deletes) the session's
+ * `<workspace>/.dsh/permission.json` via a file-mutation tool. Read-only calls
+ * (`read`, `str_replace_editor view`) and sibling files never match.
+ */
+export function targetsPermissionFile(
+  toolName: string,
+  args: unknown,
+  workspaceRoot: string,
+  permissionFile: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const targets = extractToolTargets(toolName, args)
+  if (!targets || targets.type !== 'paths') return false
+  const pathApi = pathModule(platform)
+  const norm = (p: string): string => {
+    const resolved = pathApi.resolve(workspaceRoot, p)
+    return platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  const wanted = norm(permissionFile)
+  for (const entry of targets.entries) {
+    if (entry.group === 'read') continue
+    if (norm(entry.path) === wanted) return true
+  }
+  return false
+}
+
+/**
  * True iff this tool call's escalation is explicitly and safely covered by `allow`.
  */
 export function allowsEscalation(set: CompiledRuleSet, targets: ToolTargets): boolean {

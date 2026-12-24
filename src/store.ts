@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { normalizeFsPath, pathModule } from './paths.js'
+import { normalizeFsPath } from './paths.js'
 import { compileRuleSet, type CompiledRuleSet, type NormalizedPermissionInput } from './rules.js'
 import type { LoggerLike, SandboxMode, SessionLike } from './types.js'
 import {
@@ -58,22 +58,6 @@ function makeOutcome(
     normalized,
   }
 }
-
-const STARTER_TEMPLATE =
-  JSON.stringify(
-    {
-      permissions: {
-        allow: [],
-        deny: [],
-        ask: [],
-        additionalDirectories: [],
-      },
-    },
-    null,
-    2,
-  ) + '\n'
-
-export { STARTER_TEMPLATE }
 
 export class PermissionStore {
   private readonly options: PermissionStoreOptions
@@ -383,17 +367,6 @@ export class PermissionStore {
       aclEnabled: extra.aclEnabled,
     })
     return { exists: true, outcome }
-  }
-
-  async createTemplateIfMissing(filePath: string): Promise<boolean> {
-    try {
-      await fs.promises.mkdir(pathModule(this.platform).dirname(filePath), { recursive: true })
-      await fs.promises.writeFile(filePath, STARTER_TEMPLATE, { encoding: 'utf8', flag: 'wx' })
-      return true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST') return false
-      throw error
-    }
   }
 
   /** Used by tests and diagnostics to inspect watcher refcount. */

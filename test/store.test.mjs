@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { PermissionStore, STARTER_TEMPLATE } from '../lib/store.js'
+import { PermissionStore } from '../lib/store.js'
 
 function createFakeLogger() {
   const warnings = []
@@ -55,26 +55,8 @@ function writeJson(filePath, data) {
   fs.writeFileSync(filePath, typeof data === 'string' ? data : JSON.stringify(data), 'utf8')
 }
 
-test('createTemplateIfMissing creates nested dirs once and never overwrites existing file', async t => {
-  const tmp = makeTempDir(t)
-  const { store } = makeStore(t)
-  const filePath = path.join(tmp, 'deep', 'nested', '.dsh', 'permission.json')
-
-  assert.equal(fs.existsSync(filePath), false)
-  const created = await store.createTemplateIfMissing(filePath)
-  assert.equal(created, true)
-  assert.equal(fs.existsSync(filePath), true)
-  assert.equal(fs.readFileSync(filePath, 'utf8'), STARTER_TEMPLATE)
-  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-  assert.deepEqual(parsed, {
-    permissions: { allow: [], deny: [], ask: [], additionalDirectories: [] },
-  })
-
-  const customContent = JSON.stringify({ permissions: { allow: ['Bash(ls:*)'] } })
-  fs.writeFileSync(filePath, customContent, 'utf8')
-  const second = await store.createTemplateIfMissing(filePath)
-  assert.equal(second, false)
-  assert.equal(fs.readFileSync(filePath, 'utf8'), customContent)
+test('store never auto-creates permission files (no template creation API)', () => {
+  assert.equal(PermissionStore.prototype.createTemplateIfMissing, undefined)
 })
 
 test('cold load, shared watcher attach, hot reload, last-good retention, missing and detach refcount', async t => {

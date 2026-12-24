@@ -2,6 +2,7 @@ import {
   allowsEscalation,
   extractToolTargets,
   findDenyOrAsk,
+  targetsPermissionFile,
   type ToolTargets,
 } from './rules.js'
 import type { PermissionStore } from './store.js'
@@ -36,6 +37,7 @@ export interface PolicyControllerOptions {
   getPermissionFile: (workspaceRoot: string) => string
   ttlMs?: number
   maxEntries?: number
+  platform?: NodeJS.Platform
 }
 
 export class PolicyController {
@@ -123,17 +125,41 @@ export class PolicyController {
 
     try {
       if (!exec.agent) return downstream
+      if (downstream.kind !== 'allow') return downstream
       const wsRoot = this.options.getWorkspaceRoot(exec.agent.session)
+      const permissionFile = this.options.getPermissionFile(wsRoot)
+
+      // Built-in rule: modifying (or creating via file tools) this workspace's permission.json
+      // always asks the human — independent of file existence, file validity, or allow rules.
+      if (
+        targetsPermissionFile(
+          exec.name,
+          exec.arguments,
+          wsRoot,
+          permissionFile,
+          this.options.platform ?? process.platform,
+        )
+      ) {
+        return {
+          kind: 'ask',
+          reason: 'Permission file modification requires user confirmation',
+          displayReason: {
+            en: `Confirm change to workspace permission file (${permissionFile})`,
+            zh: `确认修改工作区权限文件 .dsh/permission.json（${permissionFile}）？`,
+          },
+        }
+      }
+
       const set = this.rulesForRoot(wsRoot)
       const targets = extractToolTargets(exec.name, exec.arguments)
       if (!targets) return downstream
       const hit = findDenyOrAsk(set, targets)
       if (!hit) return downstream
-      if (hit.kind === 'deny' && downstream.kind === 'allow') {
-        // Defense-in-depth alongside ctx.tools.guard (never overrides an existing downstream decision).
+      if (hit.kind === 'deny') {
+        // Defense-in-depth alongside ctx.tools.guard.
         return { kind: 'deny', reason: `Denied by ${wsRoot}/.dsh/permission.json rule "${hit.rule}"` }
       }
-      if (hit.kind === 'ask' && downstream.kind === 'allow') {
+      if (hit.kind === 'ask') {
         return {
           kind: 'ask',
           reason: `Workspace permission rule requires confirmation: ${hit.rule}`,

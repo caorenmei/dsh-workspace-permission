@@ -28,6 +28,7 @@ const PROMPT_HINT_TEXT = [
   '- Directories listed in `additionalDirectories` (including `${USERPROFILE}` expansion) are already writable in `workspace-write` mode; do not escalate solely to write to them.',
   '- When a command matching an `allow` rule is denied by the sandbox, you may retry it once with `sandbox_permissions` + `justification` as usual; its escalation approval may be auto-approved without a user prompt (when approval policy is `ask`).',
   '- Rules in `deny` are always forbidden (even with escalation); never attempt to work around them. `read-only` mode never grants extra directory writes through this file.',
+  '- This plugin never creates `.dsh/permission.json` automatically; creating, editing, or deleting it via file tools always asks the user for confirmation (never auto-approved).',
   '- Format lives under permissions.allow/deny/ask/additionalDirectories; suggest `/workspace-permission validate` to check format and `/workspace-permission reload` to apply changes immediately.',
 ].join('\n')
 
@@ -104,7 +105,6 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
         if (!payload?.agent) return undefined
         try {
           await grants.syncForAgent(payload.agent, {
-            allowCreateTemplate: true,
             signal: payload.signal,
           })
         } catch (error) {
@@ -166,9 +166,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
         if (agentsService && typeof agentsService.list === 'function') {
           for (const existingAgent of agentsService.list()) {
             if (existingAgent?.session) {
-              void grants
-                .syncForAgent(existingAgent, { allowCreateTemplate: false })
-                .catch(() => {})
+              void grants.syncForAgent(existingAgent).catch(() => {})
             }
           }
         }

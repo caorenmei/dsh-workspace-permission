@@ -37,7 +37,6 @@ interface SessionGrantState {
   fsDisposers: Map<string, () => void>
   aclReleases: Map<string, () => void>
   lastDirReport: DirGrantReport[]
-  templateAttempted: boolean
   missingCandidates: string[]
   syncChain: Promise<void>
   disposed: boolean
@@ -136,7 +135,6 @@ export class GrantCoordinator {
   syncForAgent(
     agent: AgentLike,
     opts: {
-      allowCreateTemplate?: boolean
       cwdOverride?: string
       forceReload?: boolean
       signal?: AbortSignal
@@ -155,7 +153,6 @@ export class GrantCoordinator {
         fsDisposers: new Map(),
         aclReleases: new Map(),
         lastDirReport: [],
-        templateAttempted: false,
         missingCandidates: [],
         syncChain: Promise.resolve(),
         disposed: false,
@@ -167,24 +164,8 @@ export class GrantCoordinator {
       if (targetState.disposed || this.disposed) return
       const wsRoot = this.resolveWorkspaceRoot(agent.session, opts.cwdOverride)
       const filePath = this.permissionFileForRoot(wsRoot)
-      const remote = this.isRemoteSession(agent.session)
 
-      if (
-        opts.allowCreateTemplate &&
-        this.deps.options.createIfMissing &&
-        !targetState.templateAttempted
-      ) {
-        targetState.templateAttempted = true
-        if (!remote) {
-          try {
-            await this.deps.store.createTemplateIfMissing(filePath)
-          } catch (error) {
-            this.deps.logger.warn(
-              `[workspace-permission] could not create starter permission.json at ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-            )
-          }
-        }
-      }
+      // Never create permission.json or .dsh here: workspace permission files are strictly read-only.
 
       // Re-read from disk on explicit sync so newly attached agents see current rules immediately.
       const snapshot = opts.forceReload !== false
@@ -226,8 +207,8 @@ export class GrantCoordinator {
   recheckMissing(agent: AgentLike): void {
     const state = this.sessions.get(agent.session)
     if (!state) {
-      // Session predates plugin activation (or reload): sync initial grants without creating templates.
-      void this.syncForAgent(agent, { allowCreateTemplate: false, forceReload: false }).catch(() => {})
+      // Session predates plugin activation (or reload): sync initial grants without creating any files.
+      void this.syncForAgent(agent, { forceReload: false }).catch(() => {})
       return
     }
     if (state.disposed || state.missingCandidates.length === 0) return

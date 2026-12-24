@@ -46,7 +46,6 @@ function makeFixture(t, initialData) {
   const filePath = initialData !== undefined ? writePermission(ws, initialData) : path.join(ws, '.dsh', 'permission.json')
   const logger = createFakeLogger()
   const options = resolveOptions({
-    createIfMissing: false,
     windowsAclGrants: false,
     watchIntervalMs: 5000,
     promptHint: false,

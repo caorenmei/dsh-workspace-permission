@@ -14,7 +14,7 @@
 
 ### 1. 配置文件示例（`<workspace>/.dsh/permission.json`）
 
-`<workspace>` 指会话当前工作目录（与沙箱 `workspaceRoot` 同源，不是 Git 根目录）。会话首次启动且文件不存在时会自动创建全空安全模板（独占 `wx` 创建，不覆盖已有文件）。
+`<workspace>` 指会话当前工作目录（与沙箱 `workspaceRoot` 同源，不是 Git 根目录）。**文件或 `.dsh` 目录不存在时，插件绝不会自动创建任何文件或目录**，仅按无规则生效运行（本插件对 `permission.json` 始终只读）。
 
 ```json
 {
@@ -32,6 +32,13 @@
 ```
 
 也兼容不带 `permissions` 外层的顶层写法，推荐使用上面的标准 `permissions` 外层。
+
+### 权限文件本身的保护（内置规则，始终开启）
+
+- 通过 DSH 文件工具（`write`/`edit`/`apply_patch`/`str_replace_editor` 的写操作）**新建、修改、删除或移动覆盖** `<workspace>/.dsh/permission.json` 时，一律在 `tools/pre-execute` 返回 **`ask`** 请求用户确认。
+- 不依赖文件是否存在或格式是否正确（文件不存在时 Agent 想自己创建它也会先弹确认）；**不能被 `allow` 规则豁免，也不会被提权自动批准器放行**（`reason` 非提权前缀，直接交给人工应答器）。
+- `approval=ask` 时弹人工确认；`approval=never` 时由 DSH 直接拒绝修改（fail-closed）。只读操作（`read`/`view`）和 `.dsh` 下其它文件不触发这条内置规则。
+- 边界：仅按精确路径拦截文件工具；`pwsh`/`bash` 里脚本间接写文件不在此精确识别范围内（可自行配 `Bash` 的 `deny`/`ask` 规则）。
 
 ### 2. 核心规则要点
 
@@ -88,7 +95,9 @@ Reads `<workspace>/.dsh/permission.json` (Claude Code-style `permissions`) to re
 
 ### Format & environment variables
 
-File: `<workspace>/.dsh/permission.json` where `<workspace>` is `ctx.workingDirectory.get(session)` (sandbox workspace root). A safe empty starter template is auto-created on initial session attach if missing (`createIfMissing: true`, exclusive `wx` write, never overwrites).
+File: `<workspace>/.dsh/permission.json` where `<workspace>` is `ctx.workingDirectory.get(session)` (sandbox workspace root). **The plugin never auto-creates this file or the `.dsh` directory when missing** — it runs with no rules (`missing`) and treats the permission file as strictly read-only.
+
+**Built-in protection on the permission file itself**: creating, editing, deleting, or `Move to`-overwriting `<workspace>/.dsh/permission.json` via file tools (`write`/`edit`/`apply_patch`/`str_replace_editor` writes) always returns `{ kind: 'ask' }` from `tools/pre-execute` so the user confirms. It applies even if the file is missing or malformed, is never exempted by `allow` rules, and is never auto-approved by our escalation auto-approver (its `reason` is not an escalation reason, so it goes to human answerers). With `approval: never` DSH rejects the modification (fail-closed). Reads (`read`/`view`) and other `.dsh` files do not trigger this built-in rule. Limitation: precise path interception covers file tools only; arbitrary shell script writes cannot be pre-identified by exact path.
 
 ```json
 {
@@ -138,7 +147,6 @@ Windows `AclWriteGrant` writes a Low integrity label on target trees (first gran
 - id: workspace-permission
   name: '@caorenmei/dsh-workspace-permission'
   config:
-    createIfMissing: true      # auto-create safe empty template on new session start (default true)
     windowsAclGrants: true     # Windows subprocess NTFS ACL grants (default true)
     bashMatchesPwsh: true      # Bash(...) rules also match pwsh (default true)
     watchIntervalMs: 800       # file stat polling interval, 200..60000 ms (default 800)

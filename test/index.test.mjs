@@ -33,7 +33,7 @@ test('plugin exports metadata and service type guards', () => {
   assert.equal(asSandboxPolicyService(sp), sp)
 })
 
-test('apply wires guard, events, command and prompt section, and cleans up on dispose', () => {
+test('apply wires guard, events, command and prompt section, and cleans up on dispose', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-wp-test-'))
   const logger = createFakeLogger()
   const handlers = new Map()
@@ -106,7 +106,7 @@ test('apply wires guard, events, command and prompt section, and cleans up on di
   }
 
   try {
-    apply(ctx, { windowsAclGrants: false, createIfMissing: false, promptHint: true })
+    apply(ctx, { windowsAclGrants: false, promptHint: true })
 
     assert.equal(typeof guardFn, 'function')
     assert.equal(registeredCommand?.name, 'workspace-permission')
@@ -127,6 +127,16 @@ test('apply wires guard, events, command and prompt section, and cleans up on di
     ]) {
       assert.equal(typeof handlers.get(evt), 'function', `missing listener for ${evt}`)
     }
+
+    // agent/created with missing permission.json must NOT create file or .dsh directory.
+    const emptyWs = path.join(tmp, 'empty-ws')
+    fs.mkdirSync(emptyWs, { recursive: true })
+    const emptyAgent = { id: 'a-empty', session: { id: 's-empty', header: { cwd: emptyWs } } }
+    await handlers.get('agent/created')({ agent: emptyAgent })
+    handlers.get('agent/pre-step')({ agent: emptyAgent }, async () => ({ kind: 'allow' })).catch(() => {})
+    await new Promise(r => setTimeout(r, 80))
+    assert.equal(fs.existsSync(path.join(emptyWs, '.dsh')), false)
+    handlers.get('agent/disposed')({ agent: emptyAgent })
 
     // Guard registered via tools.guard denies matching deny rule from permission.json.
     fs.mkdirSync(path.join(tmp, '.dsh'), { recursive: true })

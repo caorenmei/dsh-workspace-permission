@@ -18,7 +18,7 @@
 - **路径**：`<workspace>/.dsh/permission.json`
   - `<workspace>` 指会话当前工作目录（`ctx.workingDirectory.get(session)`，与沙箱 `workspaceRoot` 同源），不是向上查找的 Git 根目录。
   - 会话移动工作目录时会自动切换并加载新目录下的 `.dsh/permission.json`。
-  - 默认情况下（插件配置 `createIfMissing: true`），会话首次启动时若文件不存在会自动创建一份全空的安全模板（用独占写 `wx` 创建，绝不覆盖已有文件；因空规则不授予任何权限所以绝对安全）。
+  - **文件（或 `.dsh` 目录）不存在时，插件不会自动创建任何文件或目录**，仅按无规则生效（`missing`）运行。插件对 `permission.json` 本身始终只读，绝不替你写入或修改它。
 - **格式**：
 
 ```json
@@ -47,6 +47,16 @@
 ```
 
 也兼容不带 `permissions` 外层的顶层写法（`{ "allow": [...], "additionalDirectories": [...] }`）。推荐使用带 `permissions` 的标准外层。
+
+### 权限文件本身的保护规则（内置，始终生效）
+
+- **不自动创建**：`<workspace>/.dsh` 目录或 `permission.json` 不存在时，插件绝不创建目录或文件。
+- **修改弹 `ask`**：通过 DSH 文件工具（`write`、`edit`、`apply_patch`、`str_replace_editor` 的非只读命令）对当前会话 `<workspace>/.dsh/permission.json` 进行**新建、修改、删除或 `Move to` 覆盖**时，一律先返回 `ask` 请求用户确认：
+  - 该保护不依赖 `permission.json` 是否存在或格式是否正确（文件不存在时 Agent 想自行创建它也会先弹确认）。
+  - **不能被 `allow` 规则豁免**，也不会被本插件的提权自动批准器放行（`allow: ["Write(...)"]` 也不能跳过这个 `ask`）。
+  - 会话 `approval` 策略为 `ask` 时弹人工确认（用户批准后才写入，热更新随之生效）；为 `never` 时由 DSH 直接拒绝该修改（不弹窗也不执行，fail-closed）。
+  - 只读操作（`read`、`str_replace_editor` 的 `view`）和 `.dsh` 下的其它文件不触发这条内置规则；它也不会覆盖其它插件更严格的 `deny`/`ask` 决定。
+- **边界说明**：该内置保护按精确文件路径拦截 DSH 文件工具；通过 `pwsh`/`bash` 脚本间接写文件无法用精确路径预先识别，不在此内置保护范围内（如有需要可自行在权限文件里加 `Bash` 的 `deny`/`ask` 规则）。
 
 ---
 
@@ -222,7 +232,6 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
   config:
     windowsAclGrants: true      # Windows 下给 additionalDirectories 授子进程 NTFS ACL（默认 true）
     bashMatchesPwsh: true       # Bash(...) 规则同时匹配 pwsh（默认 true）
-    createIfMissing: true       # 会话首次启动时自动生成空模板（默认 true）
     watchIntervalMs: 800        # 文件 stat 轮询间隔毫秒，范围 200–60000（默认 800）
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
     promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
