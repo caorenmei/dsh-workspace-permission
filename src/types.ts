@@ -113,6 +113,20 @@ export interface CommandsServiceLike {
   register(definition: CommandDefinitionLike): () => void
 }
 
+export interface SkillRegistrationLike {
+  readonly name: string
+  readonly description: string
+  readonly source: string
+  readonly provider?: string
+  readonly path?: string
+  readonly resourceBase?: { kind: 'directory'; path: string }
+  readonly content: string
+}
+
+export interface SkillsServiceLike {
+  register(skill: SkillRegistrationLike): () => void
+}
+
 export interface SystemPromptServiceLike {
   section(section: PromptSectionLike): () => void
   getSectionOrder?(name: string): number

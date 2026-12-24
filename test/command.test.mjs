@@ -141,7 +141,7 @@ test('validate on invalid file returns ❌ report with field paths and leaves gr
   writePermission(f.ws, {
     permissions: {
       allow: ['WebFetch(*)'],
-      additionalDirectories: ['${TEMP}/x'],
+      additionalDirectories: ['${1BAD}/x'],
     },
   })
 

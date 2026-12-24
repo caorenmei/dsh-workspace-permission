@@ -16,7 +16,8 @@ export type DirGrantStatus =
   | 'granted'
   | 'granted-fs-only'
   | 'skipped-workspace'
-  | 'unsupported-env'
+  | 'invalid-env'
+  | 'missing-env'
   | 'missing-dir'
   | 'acl-failed'
 
@@ -245,8 +246,11 @@ export class GrantCoordinator {
     for (const raw of snapshot.set.rawValid.additionalDirectories) {
       const resolved = resolveAdditionalDirectory(raw, wsRoot, { platform: this.platform })
       if (!resolved.ok) {
-        if (resolved.kind === 'unsupported-env') {
-          report.push({ raw, status: 'unsupported-env', detail: resolved.detail })
+        if (resolved.kind === 'invalid-env') {
+          report.push({ raw, status: 'invalid-env', detail: resolved.detail })
+        } else if (resolved.kind === 'missing-env') {
+          missingCandidates.push(raw)
+          report.push({ raw, status: 'missing-env', detail: resolved.detail })
         } else {
           missingCandidates.push(raw)
           report.push({ raw, status: 'missing-dir', detail: resolved.detail })
@@ -321,18 +325,17 @@ export class GrantCoordinator {
       }
     }
 
-    // Warn once per (session, missing description signature) so logs aren't spammed by pre-step checks.
-    if (missingCandidates.length > 0) {
-      const sig = JSON.stringify(report.filter(r => r.status === 'missing-dir').map(r => r.detail))
+    // Warn once per (session, skipped-cause signature) so logs aren't spammed by pre-step checks.
+    const skippedItems = report.filter(r => r.status === 'missing-dir' || r.status === 'missing-env')
+    if (skippedItems.length > 0) {
+      const sig = JSON.stringify(skippedItems.map(r => `${r.status}:${r.detail}`))
       const prevSig = this.lastMissingWarnKey.get(state.rootKey + '::' + String(state.session.id))
       if (prevSig !== sig) {
         this.lastMissingWarnKey.set(state.rootKey + '::' + String(state.session.id), sig)
-        for (const item of report) {
-          if (item.status === 'missing-dir') {
-            this.deps.logger.warn(
-              `[workspace-permission] skipping additionalDirectories entry "${item.raw}": ${item.detail}`,
-            )
-          }
+        for (const item of skippedItems) {
+          this.deps.logger.warn(
+            `[workspace-permission] skipping additionalDirectories entry "${item.raw}": ${item.detail}`,
+          )
         }
       }
     }

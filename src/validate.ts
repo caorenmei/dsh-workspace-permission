@@ -391,7 +391,7 @@ export function validatePermissionText(
           if (
             resolved.kind === 'empty' ||
             resolved.kind === 'nul' ||
-            resolved.kind === 'unsupported-env'
+            resolved.kind === 'invalid-env'
           ) {
             errors.push({
               path: itemPath,
@@ -399,10 +399,13 @@ export function validatePermissionText(
             })
             continue
           }
-          // Static checks passed, runtime filesystem state not ready: item is kept in
-          // normalized so store/grants can pick it up later once the directory exists.
+          // Static syntax passed, environment or filesystem not ready yet: keep item in
+          // normalized so store/grants can apply it once available (missing-env also warns
+          // unconditionally so status diagnostics surface it).
           valid.additionalDirectories.push(item)
-          if (checkFs) {
+          if (resolved.kind === 'missing-env') {
+            warnings.push({ path: itemPath, message: resolved.detail })
+          } else if (checkFs) {
             warnings.push({ path: itemPath, message: `${resolved.detail}（${resolved.expanded ?? item}）` })
           }
           continue

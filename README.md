@@ -33,6 +33,10 @@
 
 也兼容不带 `permissions` 外层的顶层写法，推荐使用上面的标准 `permissions` 外层。
 
+### 内置轻量技能 `workspace-permission`
+
+插件内置了一个轻量技能（包内 `skills/workspace-permission/SKILL.md`，仅一个文件，注册到 DSH `skills` 服务，**不往工作区写任何 skill 文件**）。当你让模型配置本工作区的 `permission.json` 或修改 `allow`/`additionalDirectories`（如加 `${SCCACHE_CACHE_DIR}` 缓存目录）时，模型会通过 `skill` 工具按需加载它：技能会提醒模型尊重修改权限文件的弹窗确认（被拒绝绝不改用 shell 绕过）、先读后改/一次写对，并在写完后运行插件自带的只读校验脚本确认格式通过（规则热更新约 1–2 秒自动生效）。不想启用可用行配置 `enableSkill: false` 关闭。
+
 ### 权限文件本身的保护（内置规则，始终开启）
 
 - 通过 DSH 文件工具（`write`/`edit`/`apply_patch`/`str_replace_editor` 的写操作）**新建、修改、删除或移动覆盖** `<workspace>/.dsh/permission.json` 时，一律在 `tools/pre-execute` 返回 **`ask`** 请求用户确认。
@@ -42,7 +46,7 @@
 
 ### 2. 核心规则要点
 
-- **`additionalDirectories` 环境变量**：**只支持精确字面量 `${USERPROFILE}`**（展开为 `process.env.USERPROFILE` 或用户主目录）；支持多次出现和开头 `~`。其它 `${...}` 写法（如 `${TEMP}`、`${userprofile}`）是**格式错误**，该条跳过并在校验中报 error。`$HOME`、`%TEMP%` 等不展开，仅当普通字符。相对路径相对会话 `<workspace>` 解析。
+- **`additionalDirectories` 环境变量（支持自定义 `${VAR}`）**：支持任意合法 `${变量名}`（如 `${SCCACHE_CACHE_DIR}`、`${USERPROFILE}`、`${TEMP}`），变量名须匹配 `[A-Za-z_][A-Za-z0-9_]*`，取 **DSH Host 进程 `process.env`**（`${USERPROFILE}` 为空时回退用户主目录）。只展开 `${...}` 花括号写法（`$HOME`/`%TEMP%` 不展开），单次非递归替换；Windows 下变量名大小写不敏感，POSIX 区分大小写。若某变量**未设置或为空串**，为避免拼出 `/cache` 这类根目录路径，该条目运行时会**暂时跳过并给警告（warning，格式仍算通过）**，环境补齐并重载后生效；若是 `${}`、`${1A}`、未闭合 `${FOO` 等**畸形占位符**，则判为**格式错误（error）**。路径开头还支持 `~`，相对路径相对会话 `<workspace>` 解析。注意：新设或修改系统环境变量后需重启 DSH Host 才会进入 Host `process.env`；终端 CLI 校验读的是运行 CLI 的那个终端环境。
 - **生效范围**：`additionalDirectories` 只在 **`workspace-write`** 下授予写权限；**`read-only` 下不授予写权限**。Windows 下授权同时作用于内置文件工具和（默认）该工作区所有会话的 `workspace-write` 沙箱子进程（共享 `workspaceWriteSid`，插件按引用计数管理撤销）。
 - **命令匹配**：`Bash(...)` 默认同时匹配 `bash` 和 `pwsh`（`bashMatchesPwsh: false` 可关闭）；`Pwsh(...)`/`PowerShell(...)` 只匹配 `pwsh`。末尾 `:*` 为前缀语义（`Bash(npm run test:*)` 匹配 `npm run test` 和 `npm run test --watch`，不匹配 `npm run testing`）；否则 `*` 匹配任意字符（含空格），`?` 匹配单字符，区分大小写。
 - **路径匹配**：`Read(...)` 对应读取工具，`Write(...)` 对应新建/写入，`Edit(...)` 对应修改（`apply_patch` 按 `Add File` / `Update`/`Delete`/`Move to` 分别归入 `write`/`edit` 组，**`Write` 和 `Edit` 规则严格分组互不交叉匹配**）。支持 `**`（跨目录）、`*`（单段内）、`?`、`~` 和相对路径；Windows 下忽略大小写。
@@ -73,7 +77,7 @@ npm run validate -- "D:\path\to\workspace"
 
 ### 4. 错误（errors）与警告（warnings）怎么区分
 
-- **`errors`（`ok: false` / 终端退出码 1，对应项运行时不生效）**：JSON 语法错误（附行列号）、根节点非对象、超文件大小上限、`permissions` 非对象、四个列表字段不是字符串数组、规则不是字符串/无括号/未知工具前缀（如 `WebFetch(*)`）/空括号/`:*` 空前缀/含 NUL；目录项为空串/含 NUL/含 `${USERPROFILE}` 以外的 `${...}`；以及**把 `"permissions"` 拼错成 `"permission"`**（少 `s` 判为错误，确保不会让你以为规则生效了）。
+- **`errors`（`ok: false` / 终端退出码 1，对应项运行时不生效）**：JSON 语法错误（附行列号）、根节点非对象、超文件大小上限、`permissions` 非对象、四个列表字段不是字符串数组、规则不是字符串/无括号/未知工具前缀（如 `WebFetch(*)`）/空括号/`:*` 空前缀/含 NUL；目录项为空串/含 NUL/含畸形 `${...}` 占位符（如 `${}`、`${1BAD}`、`${A-B}`、未闭合 `${FOO`）；以及**把 `"permissions"` 拼错成 `"permission"`**（少 `s` 判为错误，确保不会让你以为规则生效了）。
 - **`warnings`（不影响 `ok` 和退出码，但逐条列出）**：未识别的字段名、顶层字段被 `permissions` 内同名字段覆盖、`additionalDirectories` 目录当前不存在（建好后会在后续回合自动补授权）或位于工作区内冗余或命中 ACL 安全禁区（仅跳过子进程 ACL，文件工具仍可写）、当前会话为 `read-only` 或插件关了 `windowsAclGrants` 的提示。
 - **热更新 `last-good` 与磁盘校验的区别**：热更新时若 JSON 语法写坏，且本次运行此前加载过有效规则，运行中会话保留上一次有效规则防 ACL 抖动（若初次加载就是坏文件或此前不存在，则按空规则运行）；文件被删除回到无规则。两个 `validate` 校验入口始终读磁盘实时内容，因此永远反映文件当前的真实错误。
 
@@ -110,7 +114,7 @@ File: `<workspace>/.dsh/permission.json` where `<workspace>` is `ctx.workingDire
 }
 ```
 
-- Only the exact literal **`${USERPROFILE}`** is expanded in `additionalDirectories` (to `process.env.USERPROFILE` or home); leading `~` also expands. Any other `${...}` placeholder (like `${TEMP}`) is an **error** and skipped. Bare `$`/`%` are literal.
+- **`${VAR}` environment variables** in `additionalDirectories`: any `${NAME}` matching `[A-Za-z_][A-Za-z0-9_]*` is expanded from the **DSH Host process `process.env`** (e.g. `${SCCACHE_CACHE_DIR}`); `${USERPROFILE}` falls back to `os.homedir()` when unset/empty. Expansion is single-pass non-recursive (`$VAR` and `%VAR%` are literal). Windows variable lookup is case-insensitive (POSIX case-sensitive). Leading `~` also expands. **Unset or empty-string variables never expand to `''`** — to avoid turning `${UNSET}/cache` into `/cache`, the entry is skipped at runtime with a **warning** (format `ok` stays true), and applies once the env is present and reloaded. Malformed placeholders (`${}`, `${1A}`, `${A-B}`, unclosed `${FOO`) are format **errors**. New/changed OS environment variables require restarting the DSH Host process to appear in Host `process.env`; CLI validation reads the terminal process environment running the CLI.
 - `additionalDirectories` grant writes only in `workspace-write`, never `read-only`. Directories are registered only as canonical `realpathSync.native` existing directories (preventing `SANDBOX_INVALID_ROOT` on other file calls); missing ones are retried later. Inside-workspace entries are skipped as redundant.
 - Rules use `Tool(pattern)` only (`Bash`, `Pwsh`/`PowerShell`, `Read`, `Write`, `Edit`). `Bash` matches `bash` + `pwsh` (`bashMatchesPwsh` default `true`). Command trailing `:*` is prefix match; `*` matches anything including spaces. Path rules support `**`, `*`, `?`, `~`, relative to `<workspace>`; **`Write` and `Edit` are distinct non-overlapping groups** (`write`→`Write`, `edit`→`Edit`, `str_replace_editor` mapped by command, `apply_patch` `Add File`→`Write` vs `Update/Delete/Move`→`Edit`; a patch with both needs both rules to auto-approve).
 - Compound command guardrails for `allow` escalation auto-approval: every quote-split segment must match `allow` and not `deny`/`ask`, and no backtick/`$(`, unbalanced quotes, empty segments, or unquoted `<`/`>`/`&` are allowed; otherwise `next()` defers to human prompt.
@@ -133,13 +137,17 @@ npm run validate -- "D:\path\to\workspace"   # from the plugin directory
 
 ### Errors vs warnings & hot reload
 
-- **Errors** (`ok: false`, exit `1`, item skipped at runtime): size limit exceeded, JSON syntax error (with line/column), non-object root, non-object `permissions`, non-array `allow`/`deny`/`ask`/`additionalDirectories` (that field treated as empty), non-string or malformed rule strings (bare `Bash`, unknown prefix like `WebFetch`, empty `Bash()`), NUL chars, empty/NUL dir strings, non-`${USERPROFILE}` `${...}` placeholders, and the misspelled key `"permission"` (missing `s`).
-- **Warnings** (do not affect `ok` or exit code): unknown keys, top-level keys shadowed by `permissions.<key>`, currently missing directories, redundant inside-workspace directories, ACL safety exclusions on a directory (file-tool root still registered), `read-only` mode context, `windowsAclGrants: false` context.
+- **Errors** (`ok: false`, exit `1`, item skipped at runtime): size limit exceeded, JSON syntax error (with line/column), non-object root, non-object `permissions`, non-array `allow`/`deny`/`ask`/`additionalDirectories` (that field treated as empty), non-string or malformed rule strings (bare `Bash`, unknown prefix like `WebFetch`, empty `Bash()`), NUL chars, empty/NUL dir strings, malformed `${...}` placeholders (`${}`, `${1A}`, `${A-B}`, unclosed `${FOO`), and the misspelled key `"permission"` (missing `s`).
+- **Warnings** (do not affect `ok` or exit code): referenced `${VAR}` environment variables in `additionalDirectories` being unset or empty (entry temporarily skipped), unknown keys, top-level keys shadowed by `permissions.<key>`, currently missing directories, redundant inside-workspace directories, ACL safety exclusions on a directory (file-tool root still registered), `read-only` mode context, `windowsAclGrants: false` context.
 - **Hot reload `last-good` vs disk validation**: on hot reload, file-level JSON/root/size errors keep the previous valid rule snapshot only if a valid snapshot was previously loaded in this runtime (initial invalid/missing files run empty rules; deleting the file resets to no rules). Both `validate` entry points always read live disk content. Diagnostics appear above rule lists in status output, and `reload` headers state when errors exist.
 
 ### Windows ACL caveats & uninstall
 
 Windows `AclWriteGrant` writes a Low integrity label on target trees (first grant on large trees propagates inheritance); official `revokeWrite` does not fully restore a NULL DACL. ACL safety skips (file tools still get writable roots): filesystem root, `os.tmpdir()` itself or its ancestors, and `dsh-*` directories directly under `os.tmpdir()`. Refcounts are keyed by `(writeSid, canonicalDir)` so grants are only revoked when the last holder releases. Disabling/uninstalling the plugin releases all `registerWritableRoot` registrations, revokes its refcounted ACL grants, and closes watchers (leaving DSH's own workspace ACEs untouched). Only use broad rules in workspaces you trust.
+
+## Bundled lightweight skill `workspace-permission`
+
+The plugin ships one small file, `skills/workspace-permission/SKILL.md` (~50 lines of body, no helper scripts or reference folders), registered on activation via `ctx.skills.register` (**it never writes skill files into your workspace `.dsh/skills`** and unregisters when the plugin is disabled). When you ask the agent to configure this workspace's permissions or edit `.dsh/permission.json` (e.g. allowing a cache dir via `${SCCACHE_CACHE_DIR}`), the model loads it on demand with the `skill` tool. It briefly teaches: respect the built-in `ask` confirmation and never bypass it with shell commands when rejected, `write` directly when missing / `read` before minimal `edit` when present, the compact format and `${VAR}` rules, and running the plugin's read-only validator script (`node "<abs validator path>" "<permission.json>"`) after a successful edit until exit code `0` (hot reload applies within ~1–2s).
 
 ## Row configuration (`cordis.patch.yml`)
 
@@ -152,4 +160,5 @@ Windows `AclWriteGrant` writes a Low integrity label on target trees (first gran
     watchIntervalMs: 800       # file stat polling interval, 200..60000 ms (default 800)
     fileMaxBytes: 262144       # max permission.json bytes (default 256 KiB)
     promptHint: true           # static system prompt hint section (default true)
+    enableSkill: true          # register bundled workspace-permission skill (default true)
 ```

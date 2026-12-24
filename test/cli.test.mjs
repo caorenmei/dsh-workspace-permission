@@ -48,7 +48,7 @@ test('cli rejects invalid rules and unsupported env placeholders with exit code 
   writeFile(file, {
     permissions: {
       allow: ['WebFetch(*)'],
-      additionalDirectories: ['${TEMP}/x'],
+      additionalDirectories: ['${1BAD}/x'],
     },
   })
 

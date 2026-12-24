@@ -4,6 +4,7 @@ import { resolveOptions } from './config.js'
 import { GrantCoordinator } from './grants.js'
 import { PolicyController } from './policy.js'
 import { PermissionStore } from './store.js'
+import { registerWorkspaceSkill } from './skill.js'
 import {
   asSandboxPolicyService,
   asToolsService,
@@ -15,6 +16,7 @@ import {
   type LoggerLike,
   type PreToolDecisionLike,
   type SessionLike,
+  type SkillsServiceLike,
   type SystemPromptServiceLike,
   type ToolExecutionLike,
   type WorkingDirectoryServiceLike,
@@ -25,7 +27,7 @@ export const inject = ['sandboxPolicy', 'tools']
 
 const PROMPT_HINT_TEXT = [
   'Workspace .dsh/permission.json rules may be active for this session:',
-  '- Directories listed in `additionalDirectories` (including `${USERPROFILE}` expansion) are already writable in `workspace-write` mode; do not escalate solely to write to them.',
+  '- Directories listed in `additionalDirectories` (including `${VAR}` environment variables) are already writable in `workspace-write` mode; do not escalate solely to write to them. To create or edit `.dsh/permission.json` for the user, load the `workspace-permission` skill.',
   '- When a command matching an `allow` rule is denied by the sandbox, you may retry it once with `sandbox_permissions` + `justification` as usual; its escalation approval may be auto-approved without a user prompt (when approval policy is `ask`).',
   '- Rules in `deny` are always forbidden (even with escalation); never attempt to work around them. `read-only` mode never grants extra directory writes through this file.',
   '- This plugin never creates `.dsh/permission.json` automatically; creating, editing, or deleting it via file tools always asks the user for confirmation (never auto-approved).',
@@ -212,6 +214,24 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
             })
             return typeof dispose === 'function' ? dispose : () => {}
           }, 'workspace-permission prompt section')
+        })
+      }
+
+      if (options.enableSkill) {
+        ctx.inject(['skills'], (cctx: ContextLike) => {
+          cctx.effect(() => {
+            const skills = cctx.get('skills') as SkillsServiceLike | undefined
+            if (!skills || typeof skills.register !== 'function') return () => {}
+            try {
+              const dispose = registerWorkspaceSkill(skills)
+              return typeof dispose === 'function' ? dispose : () => {}
+            } catch (error) {
+              logger.warn(
+                `[workspace-permission] failed to register skill: ${error instanceof Error ? error.message : String(error)}`,
+              )
+              return () => {}
+            }
+          }, 'workspace-permission skill')
         })
       }
     } catch (error) {

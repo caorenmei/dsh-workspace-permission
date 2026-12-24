@@ -4,6 +4,9 @@ import path from 'node:path'
 
 export const USERPROFILE_TOKEN = '${USERPROFILE}'
 
+const ENV_TOKEN_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g
+const VALID_TOKEN_STRIP_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/g
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -12,29 +15,74 @@ export function pathModule(platform: NodeJS.Platform): typeof path.win32 {
   return platform === 'win32' ? path.win32 : (path.posix as unknown as typeof path.win32)
 }
 
-/**
- * Expands ONLY the exact literal ${USERPROFILE} token.
- * No other variable syntax ($VAR, %VAR%, ${TEMP}) is expanded.
- */
-export function expandUserProfile(
-  raw: string,
-  env: NodeJS.ProcessEnv = process.env,
-  homedirFn: () => string = os.homedir,
-): string {
-  const home = env.USERPROFILE && env.USERPROFILE.trim() !== '' ? env.USERPROFILE : homedirFn()
-  return raw.split(USERPROFILE_TOKEN).join(home)
+export interface EnvExpansion {
+  /** Non-null iff every referenced variable resolved to a non-empty value. */
+  readonly expanded: string | null
+  readonly missing: string[]
 }
 
 /**
- * Returns the first unsupported `${...}` placeholder (including unclosed `${`),
- * or null when none exists besides exact `${USERPROFILE}`.
+ * Expands `${VAR}` tokens (e.g. ${SCCACHE_CACHE_DIR}, ${USERPROFILE}) once, without recursion.
+ * - ${USERPROFILE} falls back to homedir when USERPROFILE is unset/empty.
+ * - Any other variable that is undefined or empty puts its name in `missing`, and `expanded`
+ *   is then null so callers never use a partially expanded path (avoiding "/cache" root bugs).
+ * - Only ${...} brace syntax is expanded ($VAR and %VAR% stay literal).
  */
-export function findUnsupportedPlaceholder(raw: string): string | null {
-  const withoutSupported = raw.split(USERPROFILE_TOKEN).join('')
-  const start = withoutSupported.indexOf('${')
+export function expandEnvVars(
+  raw: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homedirFn: () => string = os.homedir,
+  platform: NodeJS.Platform = process.platform,
+): EnvExpansion {
+  let lowerKeys: Map<string, string> | null = null
+  if (platform === 'win32') {
+    lowerKeys = new Map()
+    for (const key of Object.keys(env)) {
+      if (env[key] !== undefined) {
+        const lk = key.toLowerCase()
+        if (!lowerKeys.has(lk)) lowerKeys.set(lk, key)
+      }
+    }
+  }
+  const lookup = (name: string): string | undefined => {
+    if (Object.prototype.hasOwnProperty.call(env, name) && env[name] !== undefined) return env[name]
+    if (lowerKeys) {
+      const realKey = lowerKeys.get(name.toLowerCase())
+      if (realKey !== undefined) return env[realKey]
+    }
+    return undefined
+  }
+
+  const missing = new Set<string>()
+  const expanded = raw.replace(ENV_TOKEN_RE, (_match, name: string) => {
+    if (name === 'USERPROFILE') {
+      const v = lookup('USERPROFILE')
+      return v && v.trim() !== '' ? v : homedirFn()
+    }
+    const v = lookup(name)
+    if (v === undefined || v === '') {
+      missing.add(name)
+      return ''
+    }
+    return v
+  })
+
+  return {
+    expanded: missing.size === 0 ? expanded : null,
+    missing: [...missing],
+  }
+}
+
+/**
+ * Returns the first malformed `${...}` placeholder (such as `${}`, `${1A}`, `${A-B}`, unclosed `${`),
+ * or null when all `${...}` placeholders are valid `${VAR}` names.
+ */
+export function findInvalidPlaceholder(raw: string): string | null {
+  const stripped = raw.replace(VALID_TOKEN_STRIP_RE, '')
+  const start = stripped.indexOf('${')
   if (start === -1) return null
-  const end = withoutSupported.indexOf('}', start)
-  return end === -1 ? withoutSupported.slice(start) : withoutSupported.slice(start, end + 1)
+  const end = stripped.indexOf('}', start)
+  return end === -1 ? stripped.slice(start) : stripped.slice(start, end + 1)
 }
 
 export function expandTilde(input: string, homedirFn: () => string = os.homedir): string {
@@ -88,8 +136,16 @@ export type DirResolution =
     }
   | {
       ok: false
-      kind: 'empty' | 'nul' | 'unsupported-env' | 'missing-dir' | 'not-directory' | 'realpath-failed'
+      kind:
+        | 'empty'
+        | 'nul'
+        | 'invalid-env'
+        | 'missing-env'
+        | 'missing-dir'
+        | 'not-directory'
+        | 'realpath-failed'
       detail: string
+      missingVars?: string[]
       expanded?: string
       candidate?: string
     }
@@ -112,16 +168,24 @@ export function resolveAdditionalDirectory(
   if (raw.includes('\0')) {
     return { ok: false, kind: 'nul', detail: '目录字符串包含非法 NUL 字符' }
   }
-  const unsupported = findUnsupportedPlaceholder(raw)
-  if (unsupported !== null) {
+  const invalid = findInvalidPlaceholder(raw)
+  if (invalid !== null) {
     return {
       ok: false,
-      kind: 'unsupported-env',
-      detail: `仅支持 \${USERPROFILE} 环境变量占位符，不支持 "${unsupported}"`,
+      kind: 'invalid-env',
+      detail: `无效的环境变量占位符 "${invalid}"：只支持 \${变量名} 形式（如 \${USERPROFILE}、\${SCCACHE_CACHE_DIR}），变量名须以字母或下划线开头`,
     }
   }
-  const expandedRaw = expandUserProfile(raw, options.env ?? process.env, homedirFn)
-  const expanded = expandTilde(expandedRaw, homedirFn).trim()
+  const envExp = expandEnvVars(raw, options.env ?? process.env, homedirFn, platform)
+  if (envExp.expanded === null) {
+    return {
+      ok: false,
+      kind: 'missing-env',
+      missingVars: envExp.missing,
+      detail: `环境变量未设置或为空：${envExp.missing.join(', ')}（该项运行时会暂时跳过；变量需在 DSH Host 进程环境中生效后重载）`,
+    }
+  }
+  const expanded = expandTilde(envExp.expanded, homedirFn).trim()
   if (expanded === '') {
     return { ok: false, kind: 'empty', detail: '目录展开后为空' }
   }

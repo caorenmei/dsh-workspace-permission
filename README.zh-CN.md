@@ -62,14 +62,17 @@
 
 ## 2. `additionalDirectories`：额外可写目录与环境变量
 
-### 环境变量（仅支持 `${USERPROFILE}`）
+### 环境变量（支持自定义 `${VAR}`）
 
-- **只支持精确字面量 `${USERPROFILE}`** 一种写法（区分大小写），展开为 Host 进程的 `process.env.USERPROFILE`（为空时回退 `os.homedir()`）。
-- 支持在字符串中多次出现，例如 `"${USERPROFILE}/a/${USERPROFILE}"`。
-- **不支持** `${TEMP}`、`${HOME}`、`${userprofile}`、`$TEMP`、`%TEMP%` 等任何其它写法：
-  - 包含其它 `${...}` 花括号占位符（如 `${TEMP}`）的条目属于**格式错误**，在运行时跳过，校验命令报 `error`。
-  - 不含花括号的 `$` 或 `%`（如 `$HOME`、`%TEMP%`）不会展开，只当作普通目录名字符（随后大概率因目录不存在而提示警告）。
+- 支持 `${变量名}` 花括号写法（变量名须匹配 `[A-Za-z_][A-Za-z0-9_]*`：字母或下划线开头，后跟字母、数字或下划线），例如 **`${SCCACHE_CACHE_DIR}`**、`${USERPROFILE}`、`${TEMP}` 等。
+- 变量值取自 **DSH Host 进程的 `process.env`**（不是某次 shell 命令临时设的环境）。特殊地，`${USERPROFILE}` 在 Host `USERPROFILE` 未设置或为空时回退到用户主目录（`os.homedir()`）。
+- 同一变量可在一条里出现多次（如 `"${USERPROFILE}/a/${USERPROFILE}"`），多条环境变量可混用（如 `"${SCCACHE_CACHE_DIR}/${USERPROFILE}"`）。替换是**单次非递归**的（变量值里若写了 `${X}` 不会二次展开）。
+- **未定义或值为空字符串的变量不会展开成空串**：为避免 `"${UNSET}/cache"` 变成 `/cache` 根目录导致误放权，只要该条里引用了未设置/为空的变量，该条目在运行时就**整体暂时跳过并给出警告（warning，而非格式错误）**；在环境中补好变量并重载（或等下回合补检）后即可自动生效。
+- **畸形占位符属于格式错误（error）**：如 `${}`、`${1BAD}`、`${MY-VAR}`（含连字符）、未闭合的 `${FOO`，会在校验中报 error 并在运行时跳过该条。
+- **其它写法不展开**：`$HOME`（无花括号）、`%TEMP%` 只当作普通目录名字符，不做变量替换。
+- **大小写规则**：Windows 下查找环境变量名不区分大小写（`${sccache_cache_dir}` 也能找到 `SCCACHE_CACHE_DIR`），Linux/macOS 区分大小写。
 - 路径开头还支持 `~` 展开为用户主目录；相对路径相对会话 `<workspace>` 解析。
+- **重要使用前提**：如果你在终端里临时 `$env:SCCACHE_CACHE_DIR = ...` 后想让沙箱用到它，需**从该终端启动/重启 DSH**，这样 Host `process.env` 才带有该变量；修改系统环境变量后也需要重启 DSH Host 进程。`/workspace-permission reload` 会重新读取当前 Host 的 `process.env`（并触发重新展开目录）。终端 CLI 校验脚本读取的是运行该 CLI 的那个终端进程的环境变量。
 
 ### 生效规则与边界
 
@@ -120,7 +123,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 ### 文件路径通配语法
 
 - 支持 `**`（跨任意层目录，含 0 层）、`*`（单个路径段内，不含 `/`）、`?`（单个非 `/` 字符）。
-- 相对路径相对会话 `<workspace>` 解析；支持 `~`；Windows 下忽略大小写、自动统一 `\` 和 `/`；路径规则内**不**展开 `${USERPROFILE}`（如需用户目录请用 `~` 或完整绝对路径）。
+- 相对路径相对会话 `<workspace>` 解析；支持 `~`；Windows 下忽略大小写、自动统一 `\` 和 `/`；路径规则内**不**展开 `${VAR}` 环境变量（如需用户目录请用 `~` 或完整绝对路径）。
 - 例子：`Write(../dist/**)` 匹配工作区同级 `dist` 目录下所有文件。
 - **分组严格不互通**：`Write(...)` 只管写入/新建（`write` 工具、`str_replace_editor create`、patch 的 `Add File`），`Edit(...)` 只管修改/删除/移动（`edit` 工具、`str_replace_editor str_replace/insert`、patch 的 `Update/Delete/Move to`），`Read(...)` 只管读取（`read` 工具、`str_replace_editor view`）。一个同时含新增与修改文件的 `apply_patch` 若要 `allow` 自动批准提权，需要 `Write` 和 `Edit` 规则分别覆盖各自路径。
 
@@ -162,7 +165,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
   - 路径参数：支持文件路径（带空格可用英文引号包裹）、工作区目录（自动检查其 `.dsh/permission.json`）或 `.dsh` 目录（自动检查其下 `permission.json`）。
   - 输出首行明确给出 `✅ 配置格式正确（0 个错误，N 个警告）` 或 `❌ 配置格式不正确（M 个错误，N 个警告）`；有错误时附最小合法示例 JSON。
 - `/workspace-permission reload`
-  立即重新读取磁盘文件（含按当前 `process.env.USERPROFILE` 重新展开目录）并刷新所有目录授权与 ACL，然后输出最新状态摘要。
+  立即重新读取磁盘文件（含按当前 Host `process.env` 重新展开 `${VAR}` 目录）并刷新所有目录授权与 ACL，然后输出最新状态摘要。
 
 ### 4.2 终端命令 `npm run validate` / `node scripts/validate-permission.mjs`（终端中使用）
 
@@ -196,12 +199,13 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 - 文件超过 `fileMaxBytes`、JSON 语法错误（附行列号）、根节点不是 JSON 对象；
 - `permissions` 字段不是对象；`allow`/`deny`/`ask`/`additionalDirectories` 不是字符串数组；
 - 规则项不是字符串、缺少括号（裸 `"Bash"`）、工具前缀不在支持列表（如 `WebFetch(...)`）、括号内为空、`:*` 前没有命令前缀、含 NUL 字符；
-- `additionalDirectories` 项为空串/纯空白、含 NUL、或包含 `${USERPROFILE}` 以外的 `${...}` 占位符（如 `${TEMP}`）；
-- 出现拼写错误的 `"permission"` 字段（少了 `s`）：判为**格式错误**（因为里面的规则一条都不会生效），不再只是警告。
+- `additionalDirectories` 项为空串/纯空白、含 NUL、或含畸形 `${...}` 占位符（如 `${}`、`${1BAD}`、`${MY-VAR}`、未闭合 `${FOO`）；
+- 出现拼写错误的 `"permission"` 字段（少了 `s`）：判为**格式错误**（因为里面的规则一条都不会生效）。
 
 **`warnings`（语法格式合法，但运行时需注意；不影响 `ok` 和退出码 0）**：
 
-- 存在未识别的顶层/`permissions` 内字段（如把 `"permissions"` 误写成 `"permission"` 时会特别提示）；
+- `additionalDirectories` 引用的某个 `${VAR}` 环境变量在环境中**未设置或为空字符串**（运行时暂时跳过该项，设置生效后重载即可）；
+- 存在未识别的顶层/`permissions` 内字段；
 - `additionalDirectories` 目录当前不存在、不是目录或 `realpath` 失败（目录建好后会自动补授权或 `reload`）；
 - 目录位于工作区内部（冗余）、或不会授予 Windows 子进程 ACL（如 ACL 安全禁区）；
 - 上下文提醒：当前会话为 `read-only`（额外目录不会授予写权限）或插件设了 `windowsAclGrants: false`。
@@ -235,13 +239,27 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
     watchIntervalMs: 800        # 文件 stat 轮询间隔毫秒，范围 200–60000（默认 800）
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
     promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
+    enableSkill: true           # 是否注册内置 workspace-permission 辅助技能（默认 true）
 ```
 
 ---
 
 ## 7. 安全须知与已知限制
 
-1. **信任工作区**：`.dsh/permission.json` 是工作区内文件。若仓库作者放入宽松的 `allow` 或 `additionalDirectories`，在你信任该工作区并运行插件时会被自动采用。请像对待 Claude Code 的 `.claude/settings.json` 一样，只在可信仓库中放置宽松规则。内置护栏：复合命令逐段校验、禁止命令替换/重定向/后台符自动批准、`deny` 永不可被覆盖、`approval: never` 不可被覆盖、`${USERPROFILE}` 之外的变量拒绝展开。
+1. **信任工作区**：`.dsh/permission.json` 是工作区内文件。若仓库作者放入宽松的 `allow` 或 `additionalDirectories`，在你信任该工作区并运行插件时会被自动采用。请像对待 Claude Code 的 `.claude/settings.json` 一样，只在可信仓库中放置宽松规则。内置护栏：复合命令逐段校验、禁止命令替换/重定向/后台符自动批准、`deny` 永不可被覆盖、`approval: never` 不可被覆盖、未设置或为空的环境变量拒绝展开成空路径。修改 `permission.json` 本身会弹内置 `ask` 确认。
+
+---
+
+## 内置轻量技能 `workspace-permission`
+
+插件随包附带一个轻量技能文件 `skills/workspace-permission/SKILL.md`（约几十行正文，无额外脚本或参考资料目录），在插件激活时通过 `ctx.skills.register` 注册为 DSH 运行时技能（**不会往你的工作区 `.dsh/skills` 里写任何文件**；停用插件即自动注销）。
+
+- **何时触发**：当你在会话中要求「给这个工作区配置 `.dsh/permission.json`」「加一条权限规则」「允许某个缓存目录（如 `${SCCACHE_CACHE_DIR}`）」时，模型会自动通过 `skill` 工具加载该技能；你也可以手动调用。
+- **技能教给模型的事（刻意保持精简）**：
+  - 只在用户要求时操作，目标路径是当前会话工作区的 `<工作区根>/.dsh/permission.json`；文件不存在时直接用 `write`（自动建 `.dsh` 目录），存在时先 `read` 再最小修改。
+  - **明确告知写入会弹内置 `ask` 确认**：若被拒绝，必须停止并说明原因，绝不改用 shell 绕过确认去写权限文件。
+  - 精简的格式速查、优先级与 `${VAR}` 环境变量规则。
+  - 写入成功后引导模型运行插件自带的只读校验脚本（`node "<校验脚本绝对路径>" "<permission.json 路径>"`）检查退出码和字段级错误；规则改动约 1–2 秒热更新自动生效，无需重启。
 2. **多插件监听顺序**：本插件以 `{ prepend: true }` 注册 `approval/request` 监听器以在 UI 弹窗前自动批准命中 `allow` 的提权。若其它第三方插件也用 `prepend` 抢占并直接返回结果而不调用 `next()`，先后注册顺序可能影响谁先生效。
 3. **远端执行主机（remote exec host）**：当会话选择了非本地执行主机时，跳过本机 NTFS ACL 与本地目录写授权（远端沙箱策略本身也会剥离 `additionalWritableRoots`）；`allow`/`deny`/`ask` 命令与路径规则仍在 Host 侧执行。
 4. **路径匹配是词法匹配**：文件 `allow`/`deny`/`ask` 路径基于参数路径解析（不解析目标文件的符号链接，因为新文件可能尚未创建）。符号链接绕过风险与常规权限规则一致，请避免用宽泛通配保护高价值目录。

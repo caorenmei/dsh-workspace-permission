@@ -144,7 +144,7 @@ test('GrantCoordinator never creates missing permission file/dirs, then manages 
     JSON.stringify({
       permissions: {
         allow: ['Bash(ls:*)'],
-        additionalDirectories: [insideDir, laterDir, externalDir, '${TEMP}/bad'],
+        additionalDirectories: [insideDir, laterDir, externalDir, '${1BAD}/bad'],
       },
     }),
     'utf8',
@@ -160,8 +160,8 @@ test('GrantCoordinator never creates missing permission file/dirs, then manages 
   assert.equal(byRaw.get(insideDir).status, 'skipped-workspace')
   assert.equal(byRaw.get(laterDir).status, 'missing-dir')
   assert.equal(byRaw.get(externalDir).status, 'granted-fs-only')
-  // '${TEMP}/bad' is an unsupported-env static error excluded from normalized rules at validation time.
-  assert.equal(byRaw.has('${TEMP}/bad'), false)
+  // '${1BAD}/bad' is an invalid-env static syntax error excluded from normalized rules at validation time.
+  assert.equal(byRaw.has('${1BAD}/bad'), false)
   const validation = h.store.getSnapshotSync(permFile, h.ws).validation
   assert.equal(validation.errors.length, 1)
   assert.equal(validation.errors[0].path, 'permissions.additionalDirectories[3]')

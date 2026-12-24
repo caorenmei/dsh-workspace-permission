@@ -150,7 +150,7 @@ test('validatePermissionText handles item-level and field-level errors with part
 })
 
 test('validatePermissionText additionalDirectories errors vs ${USERPROFILE} acceptance', t => {
-  for (const bad of ['', 'bad\0dir', '${TEMP}/cache']) {
+  for (const bad of ['', 'bad\0dir', '${1BAD}/cache', '${}/x', '${UNCLOSED']) {
     const res = validatePermissionText(
       JSON.stringify({ additionalDirectories: [bad, '${USERPROFILE}/ok'] }),
       opts({ checkFileSystem: false }),
@@ -168,6 +168,25 @@ test('validatePermissionText additionalDirectories errors vs ${USERPROFILE} acce
   assert.equal(userprofileNoFs.ok, true)
   assert.deepEqual(userprofileNoFs.errors, [])
   assert.deepEqual(userprofileNoFs.normalized.additionalDirectories, ['${USERPROFILE}/.cache/my-tool'])
+
+  // Custom ${SCCACHE_CACHE_DIR}: syntax valid even when env unset (warning only), clean when env set.
+  const missingCustom = validatePermissionText(
+    JSON.stringify({ additionalDirectories: ['${SCCACHE_CACHE_DIR}/sub'] }),
+    opts({ env: {}, platform: 'posix', checkFileSystem: false }),
+  )
+  assert.equal(missingCustom.ok, true)
+  assert.deepEqual(missingCustom.errors, [])
+  assert.equal(missingCustom.warnings.length, 1)
+  assert.ok(missingCustom.warnings[0].message.includes('SCCACHE_CACHE_DIR'))
+  assert.deepEqual(missingCustom.normalized.additionalDirectories, ['${SCCACHE_CACHE_DIR}/sub'])
+
+  const setCustom = validatePermissionText(
+    JSON.stringify({ additionalDirectories: ['${SCCACHE_CACHE_DIR}/sub'] }),
+    opts({ env: { SCCACHE_CACHE_DIR: '/any/cache-root' }, platform: 'posix', checkFileSystem: false }),
+  )
+  assert.equal(setCustom.ok, true)
+  assert.deepEqual(setCustom.warnings, [])
+  assert.deepEqual(setCustom.normalized.additionalDirectories, ['${SCCACHE_CACHE_DIR}/sub'])
 
   // Real filesystem check with real temp directory for USERPROFILE.
   const tmp = makeTempDir(t)
@@ -318,6 +337,7 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     watchIntervalMs: 800,
     fileMaxBytes: 262_144,
     promptHint: true,
+    enableSkill: true,
   })
   assert.deepEqual(resolveOptions(undefined), DEFAULT_OPTIONS)
   assert.deepEqual(resolveOptions(null), DEFAULT_OPTIONS)
@@ -332,11 +352,12 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
       watchIntervalMs: 'fast',
       fileMaxBytes: Number.NaN,
       promptHint: 1,
+      enableSkill: 'no',
     },
     logger,
   )
   assert.deepEqual(invalidTypes, DEFAULT_OPTIONS)
-  assert.equal(warnings.length, 5)
+  assert.equal(warnings.length, 6)
 
   warnings.length = 0
   assert.deepEqual(resolveOptions('not an object', logger), DEFAULT_OPTIONS)
@@ -355,6 +376,7 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
       watchIntervalMs: 1200,
       fileMaxBytes: 4096,
       promptHint: false,
+      enableSkill: false,
     },
     logger,
   )
@@ -364,6 +386,7 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     watchIntervalMs: 1200,
     fileMaxBytes: 4096,
     promptHint: false,
+    enableSkill: false,
   })
   assert.equal(warnings.length, 0)
 })

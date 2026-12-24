@@ -32,7 +32,8 @@ const STATUS_LABEL: Record<DirGrantStatus, string> = {
   granted: '已授权（workspace-write 下生效）',
   'granted-fs-only': '仅内置文件工具可写（沙箱命令子进程未获 ACL 授权）',
   'skipped-workspace': '跳过（位于工作区内，本就已可写）',
-  'unsupported-env': '错误（环境变量写法不支持，已跳过）',
+  'invalid-env': '错误（环境变量占位符语法无效，已跳过）',
+  'missing-env': '跳过（环境变量未在 Host 环境中设置或为空）',
   'missing-dir': '跳过（目录当前不存在或不可用）',
   'acl-failed': '部分失败（ACL 或注册未完成，见详情）',
 }

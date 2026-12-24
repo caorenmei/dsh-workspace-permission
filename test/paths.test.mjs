@@ -7,8 +7,8 @@ import path from 'node:path'
 import {
   USERPROFILE_TOKEN,
   classifyDirSafety,
-  expandUserProfile,
-  findUnsupportedPlaceholder,
+  expandEnvVars,
+  findInvalidPlaceholder,
   inferWorkspaceRootForFile,
   isWithin,
   normalizeTargetPathForMatch,
@@ -24,40 +24,61 @@ function makeTempDir(t) {
   return dir
 }
 
-test('expandUserProfile expands only literal ${USERPROFILE} with env/homedir fallback', () => {
+test('expandEnvVars supports custom ${VAR} plus ${USERPROFILE} home fallback, non-recursive single pass', () => {
   const home = 'C:\\Users\\alice'
-  const env = { USERPROFILE: home }
   const homedirFn = () => 'C:\\FallbackHome'
+  const env = {
+    USERPROFILE: home,
+    SCCACHE_CACHE_DIR: 'D:\\Build Cache\\sccache',
+    OTHER: 'X',
+    RECUR: '${OTHER}',
+    EMPTY_ONE: '',
+  }
 
   assert.equal(USERPROFILE_TOKEN, '${USERPROFILE}')
-  assert.equal(
-    expandUserProfile('${USERPROFILE}/a/${USERPROFILE}/b', env, homedirFn),
-    `${home}/a/${home}/b`,
-  )
-  assert.equal(
-    expandUserProfile('${TEMP}/x/%TEMP%/y/$HOME/z', env, homedirFn),
-    '${TEMP}/x/%TEMP%/y/$HOME/z',
-  )
-  assert.equal(expandUserProfile('${userprofile}/a', env, homedirFn), '${userprofile}/a')
+  assert.deepEqual(expandEnvVars('${SCCACHE_CACHE_DIR}/sub', env, homedirFn, 'win32'), {
+    expanded: 'D:\\Build Cache\\sccache/sub',
+    missing: [],
+  })
+  assert.deepEqual(expandEnvVars('${USERPROFILE}/a/${USERPROFILE}/b', env, homedirFn, 'win32').expanded, `${home}/a/${home}/b`)
+  // Adjacent text after variable name requires braces; multiple vars mix fine.
+  assert.equal(expandEnvVars('${SCCACHE_CACHE_DIR}suffix-${OTHER}', env, homedirFn, 'posix').expanded, 'D:\\Build Cache\\sccachesuffix-X')
+  // Non-recursive: ${RECUR} expands to literal '${OTHER}', not X.
+  assert.equal(expandEnvVars('${RECUR}', env, homedirFn, 'posix').expanded, '${OTHER}')
+  // $VAR without braces and %VAR% are NOT expanded.
+  assert.equal(expandEnvVars('$SCCACHE_CACHE_DIR/${SCCACHE_CACHE_DIR}/%OTHER%', env, homedirFn, 'posix').expanded, '$SCCACHE_CACHE_DIR/D:\\Build Cache\\sccache/%OTHER%')
 
-  // Missing USERPROFILE falls back to homedirFn.
-  assert.equal(expandUserProfile('${USERPROFILE}/a', {}, homedirFn), 'C:\\FallbackHome/a')
-  // Empty or whitespace USERPROFILE falls back to homedirFn.
-  assert.equal(expandUserProfile('${USERPROFILE}/a', { USERPROFILE: '' }, homedirFn), 'C:\\FallbackHome/a')
-  assert.equal(expandUserProfile('${USERPROFILE}/a', { USERPROFILE: '   ' }, homedirFn), 'C:\\FallbackHome/a')
+  // USERPROFILE missing/empty/whitespace falls back to homedirFn.
+  assert.equal(expandEnvVars('${USERPROFILE}/a', {}, homedirFn, 'posix').expanded, 'C:\\FallbackHome/a')
+  assert.equal(expandEnvVars('${USERPROFILE}/a', { USERPROFILE: '   ' }, homedirFn, 'posix').expanded, 'C:\\FallbackHome/a')
+
+  // Undefined or empty-string custom vars block expansion (expanded=null) and report missing names.
+  const m1 = expandEnvVars('${SCCACHE_CACHE_DIR}/cache', {}, homedirFn, 'posix')
+  assert.equal(m1.expanded, null)
+  assert.deepEqual(m1.missing, ['SCCACHE_CACHE_DIR'])
+  const m2 = expandEnvVars('${EMPTY_ONE}/${NOPE1}/${NOPE2}', env, homedirFn, 'posix')
+  assert.equal(m2.expanded, null)
+  assert.deepEqual(m2.missing, ['EMPTY_ONE', 'NOPE1', 'NOPE2'])
+
+  // Windows case-insensitive variable lookup vs POSIX case-sensitive.
+  assert.equal(expandEnvVars('${sccache_cache_dir}/x', env, homedirFn, 'win32').expanded, 'D:\\Build Cache\\sccache/x')
+  assert.equal(expandEnvVars('${sccache_cache_dir}/x', env, homedirFn, 'posix').expanded, null)
 })
 
-test('findUnsupportedPlaceholder detects unsupported or unclosed placeholders', () => {
-  assert.equal(findUnsupportedPlaceholder('/plain/path'), null)
-  assert.equal(findUnsupportedPlaceholder('C:\\plain\\path\\file.txt'), null)
-  assert.equal(findUnsupportedPlaceholder('${USERPROFILE}/x/${USERPROFILE}/y'), null)
-  assert.equal(findUnsupportedPlaceholder('%TEMP%\\x and $HOME/y'), null)
+test('findInvalidPlaceholder detects malformed or unclosed ${...} only', () => {
+  assert.equal(findInvalidPlaceholder('/plain/path'), null)
+  assert.equal(findInvalidPlaceholder('C:\\plain\\path\\file.txt'), null)
+  assert.equal(findInvalidPlaceholder('${USERPROFILE}/x/${SCCACHE_CACHE_DIR}/y'), null)
+  assert.equal(findInvalidPlaceholder('${TEMP}/x'), null)
+  assert.equal(findInvalidPlaceholder('${userprofile}/x/${a_1}'), null)
+  assert.equal(findInvalidPlaceholder('%TEMP%\\x and $HOME/y'), null)
 
-  assert.equal(findUnsupportedPlaceholder('${TEMP}/x'), '${TEMP}')
-  assert.equal(findUnsupportedPlaceholder('${USERPROFILE}/a/${TEMP}/b'), '${TEMP}')
-  assert.equal(findUnsupportedPlaceholder('${userprofile}/x'), '${userprofile}')
-  assert.equal(findUnsupportedPlaceholder('${UNCLOSED'), '${UNCLOSED')
-  assert.equal(findUnsupportedPlaceholder('prefix/${UNCLOSED suffix'), '${UNCLOSED suffix')
+  assert.equal(findInvalidPlaceholder('${}/x'), '${}')
+  assert.equal(findInvalidPlaceholder('${1BAD}/x'), '${1BAD}')
+  assert.equal(findInvalidPlaceholder('${MY-VAR}/x'), '${MY-VAR}')
+  assert.equal(findInvalidPlaceholder('${SCCACHE_CACHE_DIR}/a/${}'), '${}')
+  assert.equal(findInvalidPlaceholder('${UNCLOSED'), '${UNCLOSED')
+  assert.equal(findInvalidPlaceholder('prefix/${UNCLOSED suffix'), '${UNCLOSED suffix')
 })
 
 test('isWithin handles equality, nesting, sibling prefixes and win32 case-insensitivity', () => {
@@ -98,9 +119,25 @@ test('resolveAdditionalDirectory resolves existing directories and rejects inval
   assert.equal(notDir.ok, false)
   assert.equal(notDir.kind, 'not-directory')
 
-  const envVar = resolveAdditionalDirectory('${TEMP}/sub', ws, opts)
+  const envVar = resolveAdditionalDirectory('${SCCACHE_CACHE_DIR}/sub', ws, opts)
   assert.equal(envVar.ok, false)
-  assert.equal(envVar.kind, 'unsupported-env')
+  assert.equal(envVar.kind, 'missing-env')
+  assert.deepEqual(envVar.missingVars, ['SCCACHE_CACHE_DIR'])
+  assert.equal(envVar.candidate, undefined)
+
+  const badVar = resolveAdditionalDirectory('${1BAD}/sub', ws, opts)
+  assert.equal(badVar.ok, false)
+  assert.equal(badVar.kind, 'invalid-env')
+
+  // Custom env var pointing to a real directory resolves to ok:true.
+  const customCache = path.join(tmp, 'sccache-root')
+  fs.mkdirSync(customCache, { recursive: true })
+  const customOk = resolveAdditionalDirectory('${SCCACHE_CACHE_DIR}', ws, {
+    ...opts,
+    env: { SCCACHE_CACHE_DIR: customCache },
+  })
+  assert.equal(customOk.ok, true)
+  assert.equal(customOk.physical, fs.realpathSync.native(customCache))
 
   assert.equal(resolveAdditionalDirectory('', ws, opts).kind, 'empty')
   assert.equal(resolveAdditionalDirectory('    ', ws, opts).kind, 'empty')

@@ -6,6 +6,7 @@ export interface Options {
   watchIntervalMs: number
   fileMaxBytes: number
   promptHint: boolean
+  enableSkill: boolean
 }
 
 export const DEFAULT_OPTIONS: Options = {
@@ -14,6 +15,7 @@ export const DEFAULT_OPTIONS: Options = {
   watchIntervalMs: 800,
   fileMaxBytes: 262_144,
   promptHint: true,
+  enableSkill: true,
 }
 
 function readBoolean(
@@ -76,5 +78,6 @@ export function resolveOptions(raw: unknown, logger?: LoggerLike): Options {
       logger,
     ),
     promptHint: readBoolean(source, 'promptHint', DEFAULT_OPTIONS.promptHint, logger),
+    enableSkill: readBoolean(source, 'enableSkill', DEFAULT_OPTIONS.enableSkill, logger),
   }
 }
