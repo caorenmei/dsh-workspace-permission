@@ -5,7 +5,7 @@
 在 DSH 沙盒模式下按工作区读取 `<工作区>/.dsh/permission.json`（格式参考 Claude Code `settings.json` 的 `permissions` 字段），实现：
 
 - **额外允许写入其它目录**（`additionalDirectories`）：在 `workspace-write` 模式下，无需提权即可写入工作区外的指定目录。
-- **额外允许执行其它命令**（`allow` 中的 `Bash(...)` / `Pwsh(...)`）：普通命令仍然先在沙箱内执行；当被沙箱拦截、模型按 DSH 常规机制带 `sandbox_permissions` 重试时，命中 `allow` 的提权申请被自动批准（`approval` 策略为 `ask` 时免人工弹窗）。
+- **额外允许执行其它命令（给子进程提权）**（`allow` 中的 `Bash(...)` / `Pwsh(...)`）：前台调用命中 `allow` 规则时，插件直接让这次调用的**子进程以提权后的沙箱模式运行**（默认提升到 `danger-full-access`，由 `allowTargetMode` 控制），不经过审批弹窗（`approval` 为 `ask` 或 `never` 均生效），模型正常调用、无需手动传 `sandbox_permissions`。对模型主动传 `sandbox_permissions` 或后台任务等未走直接提权的路径，保留 `approval=ask` 下的提权自动批准作为兜底。
 - **额外禁止或要求确认命令/路径**（`deny` / `ask`）：优先级为 **`deny` > `ask` > `allow`**。
 - **热更新 + 格式校验命令**：改完 `permission.json` 自动生效；支持会话内斜杠命令与终端命令校验格式。
 
@@ -133,7 +133,10 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 
 1. **`deny`（硬拒绝）**：通过 `ctx.tools.guard` 执行（同步、单调、只否不放），在每次 `allow`（包括其它插件批准、人工审批通过）之后都会检查，无法被短路绕过；本插件 `tools/pre-execute` 也做了二次兜底。命令在引号外按 `&&`、`||`、`;`、`|`、`&`、换行拆段后，**完整命令或任一子段命中 `deny` 即拒绝整条命令**（防止 `echo ok && rm -rf ...` 绕过）。`apply_patch` 任一涉及路径命中即拒绝整个 patch。带 `sandbox_permissions` 提权的 `deny` 命令同样被拒绝，不会弹审批。
 2. **`ask`（执行前询问）**：未命中 `deny` 时，命中 `ask` 规则会通过 `tools/pre-execute` 返回 `{ kind: 'ask' }`（先 `await next()` 并尊重后续插件如 Auto review 的拒绝结果）。`approval` 为 `ask` 时弹人工确认；为 `never` 时按 DSH 原生语义拒绝。
-3. **`allow`（自动批准提权）**：`tools/pre-execute` 在分发前缓存 `callId → 参数`；`approval/request`（`prepend` 注册，先于 UI 弹窗桥接器）仅在以下条件**全部满足**时返回 `'allowed-once'`：
+3. **`allow`（子进程提权 + 提权自动批准兜底）**：优先级仍为 `deny` > `ask` > `allow`（两者任一命中就不会自动提权）：
+   - **主路径：子进程直接提权（`elevateAllowedCommands: true` 默认开启）**：命中 `allow`（与下方 `allowsEscalation` 相同口径：所有复合子段各自命中 `allow`、不含引号外 `>`/`<`/`2>&1` 重定向或后台 `&`、无 `` ` `` 或 `$(`、引号闭合）的前台 shell 命令，插件在每个 Agent 作用域包装 `bash`/`pwsh` 工具（不改工具 schema/输出格式），直接通过官方 `ctx.shell` 以 `{ ...standingPolicy, mode: allowTargetMode }`（默认 `'danger-full-access'`）启动子进程执行——只有目标模式比当前模式严格更宽时才提权，否则走原流程。这条路径不调用审批服务，因此在 `approval=ask` 和 `approval=never` 下都直接生效。
+   - **例外回退原工具流程的情况**：模型显式传了 `sandbox_permissions`、`run_in_background: true` 后台调用、远端执行主机（`exec.host` 非空）、执行器本身不施加沙箱、或 `allowTargetMode` 不比当前模式宽。显式传 `sandbox_permissions` 的前台调用会走下面的原有提权自动批准兜底（`approval=ask` 时写 DSH 审计日志；`never` 下按 DSH 规则拒绝）。自动提权的子进程按前台超时执行（超时由执行器 deadline 终止，不转后台 jobs）。
+   - **兜底：提权自动批准（`approval=ask` 时）**：`tools/pre-execute` 在分发前缓存 `callId → 参数`；`approval/request`（`prepend` 注册，先于 UI 弹窗桥接器）仅在以下条件**全部满足**时返回 `'allowed-once'`：
    - 审批请求确实是沙箱提权（`reason` 以 `escalate sandbox to <mode>:` 或 `escalate sandbox to <mode> on ... in ...: ` 开头）；
    - `callId` 缓存命中且未过期（10 分钟 TTL，上限 2000 条），`toolName`、会话 ID 一致，且缓存的 `args.sandbox_permissions` **等于**本次提权目标模式；
    - 命令**所有**子段各自命中至少一条 `allow` 命令规则，且不命中任何 `deny`/`ask`；
@@ -141,15 +144,17 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
    - 文件 `allow`（`Write(...)` / `Edit(...)`）要求工具涉及的所有路径全部命中**对应组**（写入组或修改组）的 `allow` 规则且不命中 `deny`/`ask`。
    - 任一条件不满足 → 调用 `next()` 交回正常人工审批或默认拒绝流程（不会自动批准，也不会报错中断）。
 
-### 审批策略对照表
+### 模式与审批策略对照表
 
-| 当前沙箱模式 | 会话 approval 策略 | `allow` 提权自动批准 | `additionalDirectories` 写目录（无需提权） | `deny` / `ask` |
+表中「`allow` 命令」列描述主路径（前台干净命中 `allow` 的子进程直接提权，`allowTargetMode` 默认 `danger-full-access`；若当前模式已不比目标窄则按原模式运行）。显式 `sandbox_permissions` 兜底自动批准在 `never` 下不生效。
+
+| 当前沙箱模式 | 会话 approval 策略 | `allow` 命中命令（前台直接提权） | `additionalDirectories` 写目录（无需提权） | `deny` / `ask` |
 |---|---|---|---|---|
-| `workspace-write` | `ask` | ✅ 生效（免人工弹窗，写审计日志） | ✅ 生效 | ✅ 生效（`ask` 弹人工确认） |
-| `workspace-write` | `never` | ❌ 不生效（DSH 强制拒绝所有提权） | ✅ 生效（无需提权） | ✅ `deny` 拒绝；`ask` 变为拒绝 |
-| `read-only` | `ask` | ✅ 生效（批准后按提权目标模式运行该次调用） | ❌ 目录不授予写权限 | ✅ 生效 |
-| `read-only` | `never` | ❌ 不生效 | ❌ 目录不授予写权限 | ✅ 生效（`ask` 变为拒绝） |
-| `danger-full-access` | `never` / `ask` | 无意义（本就全放行，`approveEscalation` 直接 no-op） | 本就全放行 | ✅ 仍生效（与 Claude Code 的 deny 一致） |
+| `workspace-write` | `ask` | ✅ 子进程直接以 `allowTargetMode` 运行 | ✅ 生效 | ✅ 生效（`ask` 弹人工确认） |
+| `workspace-write` | `never` | ✅ 子进程直接以 `allowTargetMode` 运行（无需审批） | ✅ 生效（无需提权） | ✅ `deny` 拒绝；`ask` 变为拒绝 |
+| `read-only` | `ask` | ✅ 子进程直接以 `allowTargetMode` 运行 | ❌ 目录不授予写权限 | ✅ 生效 |
+| `read-only` | `never` | ✅ 子进程直接以 `allowTargetMode` 运行（无需审批） | ❌ 目录不授予写权限 | ✅ 生效（`ask` 变为拒绝） |
+| `danger-full-access` | `never` / `ask` | 本就全放行（直接走原流程） | 本就全放行 | ✅ 仍生效（与 Claude Code 的 deny 一致） |
 
 ---
 
@@ -240,6 +245,8 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
     promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
     enableSkill: true           # 是否注册两个内置辅助技能（默认 true）
+    elevateAllowedCommands: true # 命中 allow 的前台命令子进程自动提权（默认 true）
+    allowTargetMode: danger-full-access # allow 子进程提权到的沙箱模式（默认 danger-full-access，可选 workspace-write）
 ```
 
 ---
@@ -255,7 +262,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 插件随包附带两个轻量技能（各一个 `SKILL.md`，无辅助脚本目录），在插件激活时通过 `ctx.skills.register` 注册为 DSH 运行时技能（**不会往你的工作区 `.dsh/skills` 里写任何文件**；停用插件即一起注销；行配置 `enableSkill: false` 可同时关闭两者）。
 
 - **`workspace-permission-edit`**（管创建/修改配置）：当你要求「给这个工作区配置 `.dsh/permission.json`」「加一条权限规则」时由模型按需加载。提醒模型只在用户要求时改 `<工作区根>/.dsh/permission.json`、写入必弹内置 `ask`（被拒绝绝不改用 shell 绕过）、先读后改/一次写对、格式与 `${VAR}` 规则速查，并在写后运行插件自带的只读校验脚本检查到退出码 `0`（规则约 1–2 秒热更新生效）。
-- **`workspace-permission-tool-call`**（管按 `allow` 调用命令）：当模型要调用被 `allow` 覆盖的 shell 命令时按需加载。正文极短，只给两条核心原则：先 `read` 权限文件看 `allow` 形式再写匹配的 `command`（区分精确/`:*` 通配、选对 `bash`/`pwsh` 工具）；保持 `command` 干净（换目录用 `workdir` 参数，不拼 `cd &&`、套壳或管道/`2>&1` 等包装），具体匹配与推断交给模型自己完成。
+- **`workspace-permission-tool-call`**（管按 `allow` 调用命令）：当模型要调用被 `allow` 覆盖的 shell 命令时按需加载。正文极短，只给两条核心原则：先 `read` 权限文件看 `allow` 形式再写匹配的 `command`（区分精确/`:*` 通配、选对 `bash`/`pwsh` 工具）；保持 `command` 干净（换目录用 `workdir` 参数，不拼 `cd &&`、套壳或管道/`2>&1` 等包装）——命中 `allow` 后子进程会直接提权运行，无需手动加提权参数。具体匹配与推断交给模型自己完成。
 2. **多插件监听顺序**：本插件以 `{ prepend: true }` 注册 `approval/request` 监听器以在 UI 弹窗前自动批准命中 `allow` 的提权。若其它第三方插件也用 `prepend` 抢占并直接返回结果而不调用 `next()`，先后注册顺序可能影响谁先生效。
 3. **远端执行主机（remote exec host）**：当会话选择了非本地执行主机时，跳过本机 NTFS ACL 与本地目录写授权（远端沙箱策略本身也会剥离 `additionalWritableRoots`）；`allow`/`deny`/`ask` 命令与路径规则仍在 Host 侧执行。
 4. **路径匹配是词法匹配**：文件 `allow`/`deny`/`ask` 路径基于参数路径解析（不解析目标文件的符号链接，因为新文件可能尚未创建）。符号链接绕过风险与常规权限规则一致，请避免用宽泛通配保护高价值目录。

@@ -2,6 +2,7 @@ import { AclGrantManager } from './acl.js'
 import { createPermissionCommand } from './command.js'
 import { resolveOptions } from './config.js'
 import { GrantCoordinator } from './grants.js'
+import { AllowedElevator, type ShellServiceLike } from './elevate.js'
 import { PolicyController } from './policy.js'
 import { PermissionStore } from './store.js'
 import { registerBundledSkills } from './skill.js'
@@ -28,7 +29,7 @@ export const inject = ['sandboxPolicy', 'tools']
 const PROMPT_HINT_TEXT = [
   'Workspace .dsh/permission.json rules may be active for this session:',
   '- Directories listed in `additionalDirectories` (including `${VAR}` environment variables) are already writable in `workspace-write` mode; do not escalate solely to write to them. To create or edit `.dsh/permission.json` for the user, load the `workspace-permission-edit` skill.',
-  '- When a command matching an `allow` rule is denied by the sandbox, you may retry it once with `sandbox_permissions` + `justification` as usual; its escalation approval may be auto-approved without a user prompt (when approval policy is `ask`; for clean allow-matching command strings load the `workspace-permission-tool-call` skill).',
+  '- Foreground shell commands matching an `allow` rule run in a child process already elevated to `allowTargetMode` (default `danger-full-access`) — invoke them normally and do NOT pass `sandbox_permissions` manually (load `workspace-permission-tool-call` skill for clean matching command strings). Non-allow commands still run in the sandbox first.',
   '- Rules in `deny` are always forbidden (even with escalation); never attempt to work around them. `read-only` mode never grants extra directory writes through this file.',
   '- This plugin never creates `.dsh/permission.json` automatically; creating, editing, or deleting it via file tools always asks the user for confirmation (never auto-approved).',
   '- Format lives under permissions.allow/deny/ask/additionalDirectories; suggest `/workspace-permission validate` to check format and `/workspace-permission reload` to apply changes immediately.',
@@ -73,6 +74,29 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
     getPermissionFile: wsRoot => grants.permissionFileForRoot(wsRoot),
   })
 
+  const elevator = new AllowedElevator({
+    options,
+    logger,
+    store,
+    getRootTools: () => asToolsService(ctx.get('tools')),
+    getShell: () => ctx.get('shell') as ShellServiceLike | undefined,
+    getSandboxPolicy: getSandboxPolicy,
+    getWorkingDirectory: () => {
+      const wd = ctx.get('workingDirectory') as { get?: unknown; ensure?: unknown } | undefined
+      return wd && typeof wd.get === 'function'
+        ? (wd as unknown as import('./elevate.js').WorkingDirectoryExecLike)
+        : undefined
+    },
+    getShellEnv: () => {
+      const se = ctx.get('shellEnv') as { collect?: unknown } | undefined
+      return se && typeof se.collect === 'function'
+        ? (se as { collect(exec: ToolExecutionLike): unknown })
+        : undefined
+    },
+    getWorkspaceRoot: session => grants.resolveWorkspaceRoot(session),
+    getPermissionFile: wsRoot => grants.permissionFileForRoot(wsRoot),
+  })
+
   ctx.effect(() => {
     const lifetime = new AbortController()
     const localDisposers: Array<() => void> = []
@@ -106,6 +130,13 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
       ctx.on('agent/created', async (payload: { agent: AgentLike; signal?: AbortSignal }) => {
         if (!payload?.agent) return undefined
         try {
+          elevator.syncAgent(payload.agent)
+        } catch (error) {
+          logger.warn(
+            `[workspace-permission] elevation wrapper attach failed: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+        try {
           await grants.syncForAgent(payload.agent, {
             signal: payload.signal,
           })
@@ -119,8 +150,17 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
 
       ctx.on('agent/disposed', (payload: { agent: AgentLike }) => {
         if (!payload?.agent?.session) return
+        elevator.detachAgent(payload.agent)
         policy.onAgentDisposed(payload.agent.session)
         grants.releaseSession(payload.agent.session)
+      })
+
+      ctx.on('tools/change', () => {
+        try {
+          elevator.handleToolsChange()
+        } catch {
+          // never let housekeeping break tool registry notifications
+        }
       })
 
       ctx.on(
@@ -168,6 +208,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
         if (agentsService && typeof agentsService.list === 'function') {
           for (const existingAgent of agentsService.list()) {
             if (existingAgent?.session) {
+              try { elevator.syncAgent(existingAgent) } catch { /* ignore */ }
               void grants.syncForAgent(existingAgent).catch(() => {})
             }
           }
@@ -253,6 +294,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
           // ignore disposer failure
         }
       }
+      elevator.dispose()
       grants.dispose()
       aclManager.dispose()
       store.dispose()

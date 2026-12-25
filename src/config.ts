@@ -7,6 +7,8 @@ export interface Options {
   fileMaxBytes: number
   promptHint: boolean
   enableSkill: boolean
+  elevateAllowedCommands: boolean
+  allowTargetMode: 'workspace-write' | 'danger-full-access'
 }
 
 export const DEFAULT_OPTIONS: Options = {
@@ -16,6 +18,8 @@ export const DEFAULT_OPTIONS: Options = {
   fileMaxBytes: 262_144,
   promptHint: true,
   enableSkill: true,
+  elevateAllowedCommands: true,
+  allowTargetMode: 'danger-full-access',
 }
 
 function readBoolean(
@@ -58,6 +62,18 @@ export function resolveOptions(raw: unknown, logger?: LoggerLike): Options {
   if (raw !== undefined && raw !== null && source !== raw) {
     logger?.warn('[workspace-permission] plugin config must be an object; falling back to defaults')
   }
+  let allowTargetMode: Options['allowTargetMode'] = DEFAULT_OPTIONS.allowTargetMode
+  if ('allowTargetMode' in source) {
+    const rawMode = source.allowTargetMode
+    if (rawMode === 'workspace-write' || rawMode === 'danger-full-access') {
+      allowTargetMode = rawMode
+    } else {
+      logger?.warn(
+        `[workspace-permission] invalid config.allowTargetMode: expected "workspace-write" or "danger-full-access", using default ${DEFAULT_OPTIONS.allowTargetMode}`,
+      )
+    }
+  }
+
   return {
     windowsAclGrants: readBoolean(source, 'windowsAclGrants', DEFAULT_OPTIONS.windowsAclGrants, logger),
     bashMatchesPwsh: readBoolean(source, 'bashMatchesPwsh', DEFAULT_OPTIONS.bashMatchesPwsh, logger),
@@ -79,5 +95,12 @@ export function resolveOptions(raw: unknown, logger?: LoggerLike): Options {
     ),
     promptHint: readBoolean(source, 'promptHint', DEFAULT_OPTIONS.promptHint, logger),
     enableSkill: readBoolean(source, 'enableSkill', DEFAULT_OPTIONS.enableSkill, logger),
+    elevateAllowedCommands: readBoolean(
+      source,
+      'elevateAllowedCommands',
+      DEFAULT_OPTIONS.elevateAllowedCommands,
+      logger,
+    ),
+    allowTargetMode,
   }
 }

@@ -9,7 +9,7 @@
 读取工作区 `<工作区>/.dsh/permission.json`（格式参考 Claude Code `settings.json` 的 `permissions`），在 DSH 沙盒模式下：
 
 - **`additionalDirectories`**：让 `workspace-write` 模式下直接写入工作区外指定目录，无需提权（Windows 默认通过 DSH 自带 `AclWriteGrant` 同时让沙箱内 `pwsh`/`bash` 子进程可写）。
-- **`allow` 中的命令规则**（如 `Bash(npm run build:*)`）：普通命令仍先在沙箱内执行；若被沙箱拦截、模型按 DSH 常规机制带 `sandbox_permissions` 重试一次时，命中 `allow` 的提权审批在 `approval` 策略为 `ask` 时**自动批准**（免人工弹窗，写 DSH 原生审批审计日志，不改写命令参数）。`approval` 为 `never` 时 DSH 强制拒绝提权，插件不绕过。
+- **`allow` 中的命令规则（给子进程提权）**（如 `Bash(npm run build:*)`）：前台调用命中 `allow` 时，插件在每个 Agent 作用域包装 shell 工具，直接通过官方 `ctx.shell` 让子进程以 `allowTargetMode`（默认 `danger-full-access`）运行——不弹审批（`approval` 为 `ask` 或 `never` 均生效），模型正常干净调用即可、无需手动传 `sandbox_permissions`。对模型显式传 `sandbox_permissions` 或后台任务等路径，仍保留 `approval=ask` 下的提权自动批准兜底（写 DSH 审批审计日志）。命中口径与 `workspace-permission-tool-call` 技能一致：所有复合子段各自命中 `allow`、不碰 `deny`/`ask`、不含引号外 `>`/`<`（含 `2>&1`）或后台 `&`、无 `` ` ``/`$(`、引号闭合；`deny`/`ask` 始终优先。
 - **`deny` / `ask`**：硬拒绝（`ctx.tools.guard`）与执行前询问（`tools/pre-execute`），优先级 **`deny` > `ask` > `allow`**。
 
 ### 1. 配置文件示例（`<workspace>/.dsh/permission.json`）
@@ -96,7 +96,7 @@ npm run validate -- "D:\path\to\workspace"
 Reads `<workspace>/.dsh/permission.json` (Claude Code-style `permissions`) to relax sandbox restrictions per workspace.
 
 - **`additionalDirectories`**: direct writes outside the workspace in `workspace-write` mode without escalation (`registerWritableRoot` for harness file tools and POSIX sandboxes; on Windows also `AclWriteGrant` for sandboxed `pwsh`/`bash` subprocesses by default via `windowsAclGrants: true`).
-- **`allow` command rules** (`Bash(...)`, `Pwsh(...)`): commands still run in the sandbox first; matching explicit `sandbox_permissions` escalation retries are auto-approved via `approval/request` (`prepend: true`) when approval policy is `ask`. Tool arguments are never rewritten, `approval: never` is never overridden, and DSH writes native `approval/asked` + `approval/decided` audit events.
+- **`allow` command rules (child-process elevation)** (`Bash(...)`, `Pwsh(...)`): on foreground shell calls whose clean `command` matches `allow` (`allowsEscalation` rules: every compound segment matches an `allow` rule for that tool, no `deny`/`ask` match, no unquoted `>`/`<` including `2>&1` or background `&`, no backtick/`$(`, balanced quotes), the plugin shadows `bash`/`pwsh` per Agent scope and runs the child process via DSH's own `ctx.shell` with `sandboxPolicy.mode = allowTargetMode` (default `'danger-full-access'`, applied only when strictly wider than the standing mode). No approval prompt is involved — works under both `approval: ask` and `approval: never`, with unchanged tool schema and output rendering (bounded foreground timeout via executor deadline, not promoted to jobs). Model should call normally WITHOUT `sandbox_permissions`. Fallbacks that still run the original tool path: explicit `sandbox_permissions` from the model (where `approval: ask` escalation auto-approval via `approval/request` remains as backstop, writing native audit events), `run_in_background: true`, remote `exec.host`, non-confining shell, or non-wider target mode. `deny` and `ask` always take precedence.
 - **Precedence**: `deny` (`ctx.tools.guard` + pre-execute backstop) > `ask` (`tools/pre-execute`, respects downstream decisions) > `allow`.
 
 ### Format & environment variables
@@ -165,4 +165,6 @@ The plugin ships two small `SKILL.md` files (no helper scripts or reference fold
     fileMaxBytes: 262144       # max permission.json bytes (default 256 KiB)
     promptHint: true           # static system prompt hint section (default true)
     enableSkill: true          # register both bundled skills (default true)
+    elevateAllowedCommands: true # child-process auto elevation for foreground allow-matching commands (default true)
+    allowTargetMode: danger-full-access # sandbox mode elevated allow child processes run in (default danger-full-access; or workspace-write)
 ```

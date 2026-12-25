@@ -18,6 +18,13 @@ export interface SessionLike {
 export interface AgentLike {
   readonly id?: string
   readonly session: SessionLike
+  readonly ctx?: ContextLike | undefined
+}
+
+export interface ToolDefinitionLike {
+  readonly name: string
+  execute?: (args: Record<string, unknown>, exec: ToolExecutionLike) => unknown | Promise<unknown>
+  readonly [key: string]: unknown
 }
 
 export interface ToolExecutionLike {
@@ -25,6 +32,7 @@ export interface ToolExecutionLike {
   readonly name: string
   readonly arguments: unknown
   readonly agent?: AgentLike | undefined
+  readonly host?: unknown | undefined
   readonly signal?: AbortSignal | undefined
 }
 
@@ -90,6 +98,8 @@ export interface ToolsServiceLike {
   guard(
     guard: (exec: ToolExecutionLike) => string | ToolGuardDenialLike | undefined,
   ): () => void
+  get?(name: string): ToolDefinitionLike | undefined
+  register?(tool: ToolDefinitionLike): () => void
 }
 
 export interface SandboxPolicyServiceLike {

@@ -338,6 +338,8 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     fileMaxBytes: 262_144,
     promptHint: true,
     enableSkill: true,
+    elevateAllowedCommands: true,
+    allowTargetMode: 'danger-full-access',
   })
   assert.deepEqual(resolveOptions(undefined), DEFAULT_OPTIONS)
   assert.deepEqual(resolveOptions(null), DEFAULT_OPTIONS)
@@ -353,11 +355,13 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
       fileMaxBytes: Number.NaN,
       promptHint: 1,
       enableSkill: 'no',
+      elevateAllowedCommands: 'yes',
+      allowTargetMode: 'root',
     },
     logger,
   )
   assert.deepEqual(invalidTypes, DEFAULT_OPTIONS)
-  assert.equal(warnings.length, 6)
+  assert.equal(warnings.length, 8)
 
   warnings.length = 0
   assert.deepEqual(resolveOptions('not an object', logger), DEFAULT_OPTIONS)
@@ -377,6 +381,8 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
       fileMaxBytes: 4096,
       promptHint: false,
       enableSkill: false,
+      elevateAllowedCommands: false,
+      allowTargetMode: 'workspace-write',
     },
     logger,
   )
@@ -387,6 +393,8 @@ test('resolveOptions defaults, overrides and invalid-value fallback with warning
     fileMaxBytes: 4096,
     promptHint: false,
     enableSkill: false,
+    elevateAllowedCommands: false,
+    allowTargetMode: 'workspace-write',
   })
   assert.equal(warnings.length, 0)
 })
