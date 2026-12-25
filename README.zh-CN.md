@@ -239,7 +239,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
     watchIntervalMs: 800        # 文件 stat 轮询间隔毫秒，范围 200–60000（默认 800）
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
     promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
-    enableSkill: true           # 是否注册内置 workspace-permission 辅助技能（默认 true）
+    enableSkill: true           # 是否注册两个内置辅助技能（默认 true）
 ```
 
 ---
@@ -250,16 +250,12 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 
 ---
 
-## 内置轻量技能 `workspace-permission`
+## 内置轻量技能 `workspace-permission-edit` 与 `workspace-permission-tool-call`
 
-插件随包附带一个轻量技能文件 `skills/workspace-permission/SKILL.md`（约几十行正文，无额外脚本或参考资料目录），在插件激活时通过 `ctx.skills.register` 注册为 DSH 运行时技能（**不会往你的工作区 `.dsh/skills` 里写任何文件**；停用插件即自动注销）。
+插件随包附带两个轻量技能（各一个 `SKILL.md`，无辅助脚本目录），在插件激活时通过 `ctx.skills.register` 注册为 DSH 运行时技能（**不会往你的工作区 `.dsh/skills` 里写任何文件**；停用插件即一起注销；行配置 `enableSkill: false` 可同时关闭两者）。
 
-- **何时触发**：当你在会话中要求「给这个工作区配置 `.dsh/permission.json`」「加一条权限规则」「允许某个缓存目录（如 `${SCCACHE_CACHE_DIR}`）」时，模型会自动通过 `skill` 工具加载该技能；你也可以手动调用。
-- **技能教给模型的事（刻意保持精简）**：
-  - 只在用户要求时操作，目标路径是当前会话工作区的 `<工作区根>/.dsh/permission.json`；文件不存在时直接用 `write`（自动建 `.dsh` 目录），存在时先 `read` 再最小修改。
-  - **明确告知写入会弹内置 `ask` 确认**：若被拒绝，必须停止并说明原因，绝不改用 shell 绕过确认去写权限文件。
-  - 精简的格式速查、优先级与 `${VAR}` 环境变量规则。
-  - 写入成功后引导模型运行插件自带的只读校验脚本（`node "<校验脚本绝对路径>" "<permission.json 路径>"`）检查退出码和字段级错误；规则改动约 1–2 秒热更新自动生效，无需重启。
+- **`workspace-permission-edit`**（管创建/修改配置）：当你要求「给这个工作区配置 `.dsh/permission.json`」「加一条权限规则」时由模型按需加载。提醒模型只在用户要求时改 `<工作区根>/.dsh/permission.json`、写入必弹内置 `ask`（被拒绝绝不改用 shell 绕过）、先读后改/一次写对、格式与 `${VAR}` 规则速查，并在写后运行插件自带的只读校验脚本检查到退出码 `0`（规则约 1–2 秒热更新生效）。
+- **`workspace-permission-tool-call`**（管按 `allow` 调用命令）：当模型要调用被 `allow` 覆盖的 shell 命令时按需加载。正文极短，只给两条核心原则：先 `read` 权限文件看 `allow` 形式再写匹配的 `command`（区分精确/`:*` 通配、选对 `bash`/`pwsh` 工具）；保持 `command` 干净（换目录用 `workdir` 参数，不拼 `cd &&`、套壳或管道/`2>&1` 等包装），具体匹配与推断交给模型自己完成。
 2. **多插件监听顺序**：本插件以 `{ prepend: true }` 注册 `approval/request` 监听器以在 UI 弹窗前自动批准命中 `allow` 的提权。若其它第三方插件也用 `prepend` 抢占并直接返回结果而不调用 `next()`，先后注册顺序可能影响谁先生效。
 3. **远端执行主机（remote exec host）**：当会话选择了非本地执行主机时，跳过本机 NTFS ACL 与本地目录写授权（远端沙箱策略本身也会剥离 `additionalWritableRoots`）；`allow`/`deny`/`ask` 命令与路径规则仍在 Host 侧执行。
 4. **路径匹配是词法匹配**：文件 `allow`/`deny`/`ask` 路径基于参数路径解析（不解析目标文件的符号链接，因为新文件可能尚未创建）。符号链接绕过风险与常规权限规则一致，请避免用宽泛通配保护高价值目录。

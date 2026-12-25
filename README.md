@@ -33,9 +33,11 @@
 
 也兼容不带 `permissions` 外层的顶层写法，推荐使用上面的标准 `permissions` 外层。
 
-### 内置轻量技能 `workspace-permission`
+### 内置轻量技能 `workspace-permission-edit` 与 `workspace-permission-tool-call`
 
-插件内置了一个轻量技能（包内 `skills/workspace-permission/SKILL.md`，仅一个文件，注册到 DSH `skills` 服务，**不往工作区写任何 skill 文件**）。当你让模型配置本工作区的 `permission.json` 或修改 `allow`/`additionalDirectories`（如加 `${SCCACHE_CACHE_DIR}` 缓存目录）时，模型会通过 `skill` 工具按需加载它：技能会提醒模型尊重修改权限文件的弹窗确认（被拒绝绝不改用 shell 绕过）、先读后改/一次写对，并在写完后运行插件自带的只读校验脚本确认格式通过（规则热更新约 1–2 秒自动生效）。不想启用可用行配置 `enableSkill: false` 关闭。
+插件内置两个轻量技能（各一个 `SKILL.md`，注册到 DSH `skills` 服务，**不往工作区写任何 skill 文件**，统一由行配置 `enableSkill` 控制）：
+- `workspace-permission-edit`：辅助创建或修改 `permission.json`（尊重弹窗确认、先读后改、格式与 `${VAR}` 速查、写后跑只读校验脚本确认格式通过）。
+- `workspace-permission-tool-call`：在调用被 `allow` 覆盖的 shell 命令时按需加载，正文仅两条精简原则——先 `read` 权限文件按规则形式写 `command`，以及保持命令干净（用 `workdir` 换目录、不加 `cd &&`/套壳/管道/`2>&1` 等包装），让模型自己推断匹配细节。
 
 ### 权限文件本身的保护（内置规则，始终开启）
 
@@ -145,9 +147,11 @@ npm run validate -- "D:\path\to\workspace"   # from the plugin directory
 
 Windows `AclWriteGrant` writes a Low integrity label on target trees (first grant on large trees propagates inheritance); official `revokeWrite` does not fully restore a NULL DACL. ACL safety skips (file tools still get writable roots): filesystem root, `os.tmpdir()` itself or its ancestors, and `dsh-*` directories directly under `os.tmpdir()`. Refcounts are keyed by `(writeSid, canonicalDir)` so grants are only revoked when the last holder releases. Disabling/uninstalling the plugin releases all `registerWritableRoot` registrations, revokes its refcounted ACL grants, and closes watchers (leaving DSH's own workspace ACEs untouched). Only use broad rules in workspaces you trust.
 
-## Bundled lightweight skill `workspace-permission`
+## Bundled lightweight skills `workspace-permission-edit` and `workspace-permission-tool-call`
 
-The plugin ships one small file, `skills/workspace-permission/SKILL.md` (~50 lines of body, no helper scripts or reference folders), registered on activation via `ctx.skills.register` (**it never writes skill files into your workspace `.dsh/skills`** and unregisters when the plugin is disabled). When you ask the agent to configure this workspace's permissions or edit `.dsh/permission.json` (e.g. allowing a cache dir via `${SCCACHE_CACHE_DIR}`), the model loads it on demand with the `skill` tool. It briefly teaches: respect the built-in `ask` confirmation and never bypass it with shell commands when rejected, `write` directly when missing / `read` before minimal `edit` when present, the compact format and `${VAR}` rules, and running the plugin's read-only validator script (`node "<abs validator path>" "<permission.json>"`) after a successful edit until exit code `0` (hot reload applies within ~1–2s).
+The plugin ships two small `SKILL.md` files (no helper scripts or reference folders), registered on activation via `ctx.skills.register` (**never writing skill files into your workspace `.dsh/skills`**, both removed on disable, both controlled by `enableSkill`):
+- **`workspace-permission-edit`**: loaded when the agent creates or edits `permission.json` — covers confirmation rules, format & `${VAR}` syntax, and running the injected read-only validator script after writing until exit `0`.
+- **`workspace-permission-tool-call`**: loaded when the agent invokes commands covered by `allow` rules — intentionally just two short principles (`read` the file to match the `allow` rule form and tool scope; keep `command` clean using `workdir` instead of `cd &&` and avoiding shell wrappers/pipes/`2>&1` that break string matching), letting the model infer the rest.
 
 ## Row configuration (`cordis.patch.yml`)
 
@@ -160,5 +164,5 @@ The plugin ships one small file, `skills/workspace-permission/SKILL.md` (~50 lin
     watchIntervalMs: 800       # file stat polling interval, 200..60000 ms (default 800)
     fileMaxBytes: 262144       # max permission.json bytes (default 256 KiB)
     promptHint: true           # static system prompt hint section (default true)
-    enableSkill: true          # register bundled workspace-permission skill (default true)
+    enableSkill: true          # register both bundled skills (default true)
 ```

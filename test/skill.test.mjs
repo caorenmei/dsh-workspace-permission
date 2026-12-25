@@ -5,77 +5,108 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../lib/index.js'
-import { SKILL_DESCRIPTION, SKILL_NAME, buildSkillRegistration, registerWorkspaceSkill } from '../lib/skill.js'
+import {
+  SKILL_DESCRIPTION,
+  SKILL_NAME,
+  TOOL_SKILL_DESCRIPTION,
+  TOOL_SKILL_NAME,
+  buildSkillRegistration,
+  buildToolCallSkillRegistration,
+  registerBundledSkills,
+  registerWorkspaceSkill,
+} from '../lib/skill.js'
 
-const skillFileUrl = new URL('../skills/workspace-permission/SKILL.md', import.meta.url)
-const skillFile = fileURLToPath(skillFileUrl)
+const editSkillFile = fileURLToPath(new URL('../skills/workspace-permission-edit/SKILL.md', import.meta.url))
+const toolSkillFile = fileURLToPath(new URL('../skills/workspace-permission-tool-call/SKILL.md', import.meta.url))
 
-test('SKILL.md exists, is lightweight, and has matching frontmatter description', () => {
-  assert.equal(fs.existsSync(skillFile), true)
-  const raw = fs.readFileSync(skillFile, 'utf8')
-  const lines = raw.split(/\r?\n/).length
-  assert.ok(lines <= 120, `skill too long: ${lines} lines`)
-  assert.ok(Buffer.byteLength(raw, 'utf8') < 8 * 1024, 'skill exceeds 8 KiB')
-
+function checkFrontmatter(raw, expectedName, expectedDesc) {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(raw)
   assert.ok(fm, 'frontmatter block present')
-  assert.match(fm[1], new RegExp(`^name:\\s*${SKILL_NAME}\\s*$`, 'm'))
+  assert.match(fm[1], new RegExp(`^name:\\s*${expectedName}\\s*$`, 'm'))
   const descMatch = /^\s*description:\s*['"]?(.*?)['"]?\s*$/m.exec(fm[1])
   assert.ok(descMatch)
-  assert.equal(descMatch[1], SKILL_DESCRIPTION)
+  assert.equal(descMatch[1], expectedDesc)
+  return fm[0].length
+}
 
-  // Body contains critical safety guardrails.
-  const body = raw.slice(fm[0].length)
-  assert.ok(body.includes('ask'))
-  assert.ok(body.includes('{{VALIDATOR_SCRIPT}}'))
-  assert.ok(body.includes('additionalDirectories'))
-  assert.ok(body.includes('${SCCACHE_CACHE_DIR}'))
+test('both skills exist, renamed cleanly (no old folder), and frontmatter matches constants', () => {
+  assert.equal(SKILL_NAME, 'workspace-permission-edit')
+  assert.equal(TOOL_SKILL_NAME, 'workspace-permission-tool-call')
+  assert.equal(fs.existsSync(editSkillFile), true)
+  assert.equal(fs.existsSync(toolSkillFile), true)
+  assert.equal(fs.existsSync(fileURLToPath(new URL('../skills/workspace-permission', import.meta.url))), false, 'old skill folder must be renamed away')
+
+  const editRaw = fs.readFileSync(editSkillFile, 'utf8')
+  checkFrontmatter(editRaw, SKILL_NAME, SKILL_DESCRIPTION)
+  assert.ok(editRaw.split(/\r?\n/).length <= 120)
+  assert.ok(Buffer.byteLength(editRaw, 'utf8') < 8 * 1024)
 })
 
-test('buildSkillRegistration strips frontmatter and injects existing validator script path', () => {
-  const reg = buildSkillRegistration()
-  assert.equal(reg.name, 'workspace-permission')
-  assert.equal(reg.description, SKILL_DESCRIPTION)
-  assert.equal(reg.source, 'bundled')
-  assert.ok(!reg.content.startsWith('---'))
-  assert.ok(!reg.content.includes('{{VALIDATOR_SCRIPT}}'), 'placeholder must be replaced')
-  assert.ok(reg.content.includes('validate-permission.mjs'))
-  assert.ok(fs.existsSync(reg.path), 'SKILL.md path exists')
-  assert.ok(fs.existsSync(reg.resourceBase.path), 'resourceBase directory exists')
+test('workspace-permission-tool-call keeps ONLY the two concise principle points in body', () => {
+  const raw = fs.readFileSync(toolSkillFile, 'utf8')
+  assert.ok(raw.split(/\r?\n/).length <= 20, `tool skill too long: ${raw.split(/\r?\n/).length} lines`)
+  assert.ok(Buffer.byteLength(raw, 'utf8') < 2 * 1024)
+  const bodyLenStart = checkFrontmatter(raw, TOOL_SKILL_NAME, TOOL_SKILL_DESCRIPTION)
+  const body = raw.slice(bodyLenStart)
 
-  // Extract the validator path from the command line in skill body and check it exists on disk.
-  const m = /node "([^"]*validate-permission\.mjs)"/.exec(reg.content)
-  assert.ok(m, 'validator command present in content')
-  assert.equal(fs.existsSync(m[1]), true, `injected validator script exists: ${m[1]}`)
+  // First point keywords and second point keywords present.
+  for (const kw of ['read', 'allow', 'command', 'workdir', '2>&1']) {
+    assert.ok(body.includes(kw), `body should include ${kw}`)
+  }
+  // Points 3 & 4 (retry flow / justification) intentionally omitted — model infers them.
+  assert.ok(!body.includes('justification'), 'third point (retry justification) must NOT be in body')
+  assert.ok(!body.includes('sandbox_permissions'), 'third point (sandbox_permissions) must NOT be in body')
 })
 
-test('registerWorkspaceSkill delegates to skills.register and returns disposer', () => {
-  let registered = null
-  let disposed = false
+test('skill builders strip frontmatter and point to real paths; validator path injected for edit skill', () => {
+  const editReg = buildSkillRegistration()
+  assert.equal(editReg.name, 'workspace-permission-edit')
+  assert.equal(editReg.source, 'bundled')
+  assert.ok(!editReg.content.startsWith('---'))
+  assert.ok(!editReg.content.includes('{{VALIDATOR_SCRIPT}}'))
+  assert.ok(fs.existsSync(editReg.path))
+  const m = /node "([^"]*validate-permission\.mjs)"/.exec(editReg.content)
+  assert.ok(m && fs.existsSync(m[1]))
+
+  const toolReg = buildToolCallSkillRegistration()
+  assert.equal(toolReg.name, 'workspace-permission-tool-call')
+  assert.equal(toolReg.source, 'bundled')
+  assert.ok(!toolReg.content.startsWith('---'))
+  assert.ok(fs.existsSync(toolReg.path))
+})
+
+test('registerWorkspaceSkill registers edit skill; registerBundledSkills registers both and disposes both', () => {
+  const names = []
+  let disposed = 0
   const skills = {
     register(s) {
-      registered = s
+      names.push(s.name)
       return () => {
-        disposed = true
+        disposed++
       }
     },
   }
-  const disposer = registerWorkspaceSkill(skills)
-  assert.ok(registered)
-  assert.equal(registered.name, 'workspace-permission')
-  assert.equal(disposed, false)
-  disposer()
-  assert.equal(disposed, true)
+  const dSingle = registerWorkspaceSkill(skills)
+  assert.deepEqual(names, ['workspace-permission-edit'])
+  dSingle()
+  assert.equal(disposed, 1)
+
+  names.length = 0
+  const dBoth = registerBundledSkills(skills)
+  assert.deepEqual(names, ['workspace-permission-edit', 'workspace-permission-tool-call'])
+  assert.equal(new Set(names).size, 2)
+  dBoth()
+  assert.equal(disposed, 3)
 })
 
 function runApplyWithSkills(config, provideSkills) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-wp-skill-'))
   const cleanups = []
-  let registerCalls = 0
+  const registered = []
   let disposerCalls = 0
   const skillsService = {
-    register(_s) {
-      registerCalls++
+    register(s) {
+      registered.push(s.name)
       return () => {
         disposerCalls++
       }
@@ -86,33 +117,31 @@ function runApplyWithSkills(config, provideSkills) {
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: tmp }), registerWritableRoot: () => () => {} },
     ...(provideSkills ? { skills: skillsService } : {}),
   }
-  const ctx = {
-    logger: { warn() {}, debug() {} },
-    on: () => () => {},
+  const makeEffectCtx = base => ({
+    ...base,
     effect(fn) {
       const d = fn()
       if (typeof d === 'function') cleanups.push(d)
       return d
     },
+  })
+  const ctx = makeEffectCtx({
+    logger: { warn() {}, debug() {} },
+    on: () => () => {},
     get: name => services[name],
     inject(_names, cb) {
-      // Only fire child callback when skills is provided and names includes skills? For systemPrompt/commands we pass services empty -> safe no-ops.
-      const childCtx = {
-        ...ctx,
-        get: name => (name === 'skills' ? services.skills : services[name]),
-        effect(fn) {
-          const d = fn()
-          if (typeof d === 'function') cleanups.push(d)
-          return d
-        },
-      }
-      return cb(childCtx)
+      return cb(makeEffectCtx({
+        logger: ctx.logger,
+        on: ctx.on,
+        get: name => services[name],
+        inject: ctx.inject,
+      }))
     },
-  }
+  })
 
   apply(ctx, config)
   return {
-    registerCalls: () => registerCalls,
+    registered: () => [...registered],
     disposerCalls: () => disposerCalls,
     cleanup() {
       for (const d of cleanups.splice(0).reverse()) {
@@ -123,18 +152,18 @@ function runApplyWithSkills(config, provideSkills) {
   }
 }
 
-test('apply registers bundled skill by default, cleans up on unload, and honors enableSkill:false / missing service', () => {
+test('apply registers both bundled skills by default, cleans both up, and honors enableSkill:false / missing service', () => {
   const h1 = runApplyWithSkills({}, true)
-  assert.equal(h1.registerCalls(), 1)
+  assert.deepEqual(h1.registered().sort(), ['workspace-permission-edit', 'workspace-permission-tool-call'])
   assert.equal(h1.disposerCalls(), 0)
   h1.cleanup()
-  assert.equal(h1.disposerCalls(), 1)
+  assert.equal(h1.disposerCalls(), 2)
 
   const h2 = runApplyWithSkills({ enableSkill: false }, true)
-  assert.equal(h2.registerCalls(), 0)
+  assert.deepEqual(h2.registered(), [])
   h2.cleanup()
 
   const h3 = runApplyWithSkills({}, false)
-  assert.equal(h3.registerCalls(), 0)
+  assert.deepEqual(h3.registered(), [])
   h3.cleanup()
 })

@@ -1,5 +1,5 @@
 ---
-name: workspace-permission
+name: workspace-permission-edit
 description: 'Use when creating or editing <workspace>/.dsh/permission.json (allow, deny, ask, additionalDirectories, or ${ENV_VAR} entries) for the workspace-permission DSH plugin.'
 ---
 
