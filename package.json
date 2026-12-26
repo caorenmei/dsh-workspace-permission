@@ -15,7 +15,6 @@
     },
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./skills/*": "./skills/*",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -26,7 +25,6 @@
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
-    "skills",
     "scripts",
     "README.md",
     "README.zh-CN.md",

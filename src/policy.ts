@@ -12,6 +12,7 @@ import type {
   ApprovalRequestLike,
   LoggerLike,
   PreToolDecisionLike,
+  SandboxMode,
   SessionLike,
   ToolExecutionLike,
   ToolGuardDenialLike,
@@ -28,7 +29,16 @@ interface PendingCall {
   recordedAt: number
 }
 
+interface AutoElevationGrant {
+  targetMode: SandboxMode
+  toolName: string
+  sessionId: string
+  expiresAt: number
+}
+
 const ESCALATION_REASON_RE = /^escalate sandbox to (workspace-write|danger-full-access)(?:: | on )/
+const AUTO_ELEVATION_TTL_MS = 2 * 60 * 1000
+const MAX_AUTO_ELEVATION_GRANTS = 500
 
 export interface PolicyControllerOptions {
   store: PermissionStore
@@ -45,6 +55,7 @@ export class PolicyController {
   private readonly ttlMs: number
   private readonly maxEntries: number
   private readonly pending = new Map<string, PendingCall>()
+  private readonly autoElevationGrants = new Map<string, AutoElevationGrant>()
 
   constructor(options: PolicyControllerOptions) {
     this.options = options
@@ -191,6 +202,13 @@ export class PolicyController {
         const match = ESCALATION_REASON_RE.exec(reason)
         const targetMode = match?.[1]
         const entry = this.pending.get(req.callId)
+        const grant = req.callId ? this.autoElevationGrants.get(req.callId) : undefined
+        const grantMatches =
+          grant !== undefined &&
+          grant.expiresAt > Date.now() &&
+          grant.targetMode === targetMode &&
+          grant.toolName === req.toolName &&
+          grant.sessionId === req.agent.session.id
         if (!match || !targetMode || !entry) {
           autoApprove = false
         } else if (Date.now() - entry.recordedAt > this.ttlMs) {
@@ -199,7 +217,7 @@ export class PolicyController {
         } else if (
           entry.toolName !== req.toolName ||
           entry.sessionId !== req.agent.session.id ||
-          entry.sandboxPermissions !== targetMode ||
+          (entry.sandboxPermissions !== targetMode && !grantMatches) ||
           entry.targets === null
         ) {
           autoApprove = false
@@ -219,13 +237,44 @@ export class PolicyController {
     return next()
   }
 
+  grantAutoElevation(
+    callId: string,
+    targetMode: SandboxMode,
+    toolName: string,
+    sessionId: string,
+  ): void {
+    const now = Date.now()
+    for (const [key, g] of this.autoElevationGrants) {
+      if (g.expiresAt <= now) this.autoElevationGrants.delete(key)
+    }
+    while (this.autoElevationGrants.size >= MAX_AUTO_ELEVATION_GRANTS) {
+      const oldest = this.autoElevationGrants.keys().next().value
+      if (oldest === undefined) break
+      this.autoElevationGrants.delete(oldest)
+    }
+    this.autoElevationGrants.set(callId, {
+      targetMode,
+      toolName,
+      sessionId,
+      expiresAt: now + AUTO_ELEVATION_TTL_MS,
+    })
+  }
+
+  clearAutoElevation(callId: string): void {
+    this.autoElevationGrants.delete(callId)
+  }
+
   onToolResult(callId: string): void {
     this.pending.delete(callId)
+    this.autoElevationGrants.delete(callId)
   }
 
   onAgentDisposed(session: SessionLike): void {
     for (const [key, entry] of this.pending) {
       if (entry.sessionId === session.id) this.pending.delete(key)
+    }
+    for (const [key, g] of this.autoElevationGrants) {
+      if (g.sessionId === session.id) this.autoElevationGrants.delete(key)
     }
   }
 
@@ -235,5 +284,6 @@ export class PolicyController {
 
   clear(): void {
     this.pending.clear()
+    this.autoElevationGrants.clear()
   }
 }

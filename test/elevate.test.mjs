@@ -4,17 +4,22 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AllowedElevator, toCanonicalForeground } from '../lib/elevate.js'
+import { PolicyController } from '../lib/policy.js'
 import { PermissionStore } from '../lib/store.js'
 import { resolveOptions } from '../lib/config.js'
+import { createPermissionCommand } from '../lib/command.js'
 
 function makeHarness(t, cfg = {}) {
   const {
     permissionJson = { permissions: { allow: ['Bash(node build:*)'] } },
     options: optOverrides = {},
     standingMode = 'workspace-write',
-    originalExists = true,
+    approvalPolicy = 'ask',
+    hasApprovalRequest = true,
+    jobs: customJobs,
   } = cfg
   const shellSandboxMode = 'shellSandboxMode' in cfg ? cfg.shellSandboxMode : 'workspace-write'
+
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-wp-elev-'))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const ws = path.join(tmp, 'ws')
@@ -26,253 +31,381 @@ function makeHarness(t, cfg = {}) {
       typeof permissionJson === 'string' ? permissionJson : JSON.stringify(permissionJson),
     )
   }
+
   const logger = { warnings: [], warn(...a) { this.warnings.push(a.join(' ')) } }
   const store = new PermissionStore({
     bashMatchesPwsh: true, watchIntervalMs: 5000, fileMaxBytes: 262144, logger,
   })
   t.after(() => store.dispose())
   const options = resolveOptions({ windowsAclGrants: false, ...optOverrides })
+  const policy = new PolicyController({
+    store,
+    logger,
+    getWorkspaceRoot: () => ws,
+    getPermissionFile: r => path.join(r, '.dsh', 'permission.json'),
+  })
+  t.after(() => policy.clear())
 
   const shellCalls = []
-  let shellResult = {
-    exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60000,
-    stdout: { text: 'ok-out', truncated: false },
-    stderr: { text: '', truncated: false },
-  }
   const shell = {
     sandboxMode: shellSandboxMode,
-    resolve(req) { return { ...req, workdir: req.workdir ?? ws } },
+    resolve(req) { return { ...req, workdir: req.workdir ?? ws, timeoutMs: req.timeoutMs ?? 60000 } },
     async execute(spec) {
       shellCalls.push(spec)
-      return { async result() { return shellResult } }
+      return {
+        status: 'completed', exitCode: 0, signal: null, done: Promise.resolve(),
+        observed: { stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } },
+        kill() { return false },
+        async result() {
+          return {
+            exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: spec.timeoutMs ?? 60000,
+            stdout: { text: 'shell-jobs-out', truncated: false }, stderr: { text: '', truncated: false },
+            sandbox: { mode: spec.sandboxPolicy?.mode ?? 'workspace-write', denied: false },
+          }
+        },
+      }
     },
   }
-  const sp = { resolve: () => ({ mode: standingMode, workspaceRoot: ws }), registerWritableRoot: () => () => {} }
-  const wd = { get: () => ws, ensure: async () => ws }
-  const shellEnv = { collect: () => ({ DSH_TEST: '1' }) }
 
-  const globalTools = new Map()
-  const delegateCalls = []
-  const makeOrigTool = (name) => ({
-    name,
-    description: `orig ${name}`,
-    parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
-    output: { schema: {}, render: (_a, v) => [{ type: 'text', text: String(v.stdout?.text ?? '') }] },
-    async execute(args, exec) {
-      delegateCalls.push({ name, args, exec })
-      return { delegated: true, name }
-    },
-  })
-  if (originalExists) {
-    globalTools.set('bash', makeOrigTool('bash'))
-    globalTools.set('pwsh', makeOrigTool('pwsh'))
-  }
-  const rootTools = { guard: () => () => {}, get: name => globalTools.get(name) }
+  // Simple controllable jobs mock for Path B unit cases
+  const defaultJobs = makeFakeJobs()
+  const jobs = customJobs === undefined ? defaultJobs : customJobs
 
-  function makeAgent(id) {
-    const session = { id: `sess-${id}`, header: { cwd: ws } }
-    const scopedMap = new Map()
-    let disposedCount = 0
-    const scopedTools = {
-      guard: () => () => {},
-      get: name => scopedMap.get(name) ?? globalTools.get(name),
-      register(tool) {
-        scopedMap.set(tool.name, tool)
-        return () => {
-          if (scopedMap.get(tool.name) === tool) scopedMap.delete(tool.name)
-          disposedCount++
-        }
-      },
-    }
-    const agentCtx = {
-      logger: { warn() {} },
-      on() {},
-      effect(fn) { return fn() },
-      inject() {},
-      get(service) { return service === 'tools' ? scopedTools : undefined },
-    }
-    const agent = { id, session, ctx: agentCtx }
-    return { agent, session, scopedMap, disposedCount: () => disposedCount }
+  const approval = {
+    overrideOf: () => approvalPolicy,
+    config: { policy: approvalPolicy },
+    ...(hasApprovalRequest ? { request: async () => 'rejected' } : {}),
   }
+  const rootTools = { guard: () => () => {}, get: () => ({ name: 'pwsh' }) }
 
   const elevator = new AllowedElevator({
     options,
     logger,
     store,
-    getRootTools: () => rootTools,
+    policy,
+    getTools: () => rootTools,
     getShell: () => shell,
-    getSandboxPolicy: () => sp,
-    getWorkingDirectory: () => wd,
-    getShellEnv: () => shellEnv,
+    getJobs: () => jobs,
+    getApproval: () => approval,
+    getSandboxPolicy: () => ({ resolve: () => ({ mode: standingMode, workspaceRoot: ws }), registerWritableRoot: () => () => {} }),
+    getWorkingDirectory: () => ({ get: () => ws, ensure: async () => ws }),
+    getShellEnv: () => ({ collect: () => ({ DSH_TEST: '1' }) }),
     getWorkspaceRoot: () => ws,
     getPermissionFile: r => path.join(r, '.dsh', 'permission.json'),
   })
   t.after(() => elevator.dispose())
 
+  const hookMap = new Map()
+  const ctx = {
+    on(event, fn) {
+      if (!hookMap.has(event)) hookMap.set(event, [])
+      hookMap.get(event).push(fn)
+      return () => hookMap.set(event, (hookMap.get(event) ?? []).filter(x => x !== fn))
+    },
+  }
+  const agent = { id: 'session-test-1', session: { id: 'session-test-1', header: { cwd: ws } } }
+
+  async function invoke(toolName, args, opts = {}) {
+    const callId = opts.callId ?? `call-${Math.random().toString(36).slice(2)}`
+    const exec = {
+      callId,
+      rootCallId: callId,
+      name: toolName,
+      arguments: args,
+      agent: opts.noAgent ? undefined : (opts.agent ?? agent),
+      signal: opts.signal ?? new AbortController().signal,
+      ...(opts.host !== undefined ? { host: opts.host } : {}),
+      definition: { execute: opts.nativeExecute ?? (async () => ({ kind: 'foreground', via: 'native-default' })) },
+    }
+    if (opts.skipPreExecute !== true) {
+      await policy.handlePreExecute(exec, async () => ({ kind: 'allow' }))
+    }
+    const listener = hookMap.get('tools/execute')?.[0]
+    assert.ok(listener, 'tools/execute listener must be attached')
+    let nextCalled = false
+    const next = async () => {
+      nextCalled = true
+      return { isError: false, content: [{ type: 'text', text: 'native-next' }] }
+    }
+    const out = await listener(exec, next)
+    return { out, nextCalled, exec, callId }
+  }
+
+  elevator.attach(ctx)
   return {
-    elevator, store, options, shellCalls, delegateCalls, globalTools, rootTools,
-    setShellResult(r) { shellResult = r },
-    makeAgent, makeOrigTool, ws,
+    elevator, policy, store, shellCalls, ctx, hookMap, agent, ws, logger,
+    jobs: defaultJobs, invoke,
   }
 }
 
-function execFor(toolName, args, agent) {
-  return { callId: 'call-' + Math.random(), name: toolName, arguments: args, agent, signal: new AbortController().signal }
+function makeFakeJobs(behavior = {}) {
+  const started = []
+  const removed = []
+  const killed = []
+  const states = new Map()
+  let seq = 0
+  return {
+    started, removed, killed,
+    behavior,
+    start(spec) {
+      const id = `pwsh-fake${++seq}`
+      started.push({ id, spec })
+      const h = spec.run()
+      states.set(id, h)
+      return id
+    },
+    async wait(id, _timeoutMs, _caller, signal) {
+      if (behavior.waitReject && signal) throw new Error('wait aborted')
+      const status = behavior.status ?? 'completed'
+      return { status, detail: 'exit code: 0', output: {} }
+    },
+    read(_id) {
+      return { chunks: [{ channel: 'stdout', text: 'partial-output\n' }], lossy: false, job: { status: 'running' } }
+    },
+    kill(id, _caller, reason) { killed.push({ id, reason }); return 'requested' },
+    remove(id) { removed.push(id) },
+  }
 }
 
-test('allow-matching foreground command elevates child process on first call via shell with allowTargetMode', async t => {
-  const h = makeHarness(t)
-  const a = h.makeAgent('a1')
-  h.elevator.syncAgent(a.agent)
-  const wrapper = a.scopedMap.get('pwsh')
-  assert.ok(wrapper)
-  assert.equal(wrapper.parameters.required[0], 'command') // schema preserved
+function canonicalOk() {
+  return {
+    kind: 'foreground', cwd: 'C:/ws', exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60000,
+    stdout: { text: 'native-ok', truncated: false }, stderr: { text: '', truncated: false },
+  }
+}
 
-  const args = { command: 'node build --prod', description: 'build' }
-  const res = await wrapper.execute(args, execFor('pwsh', args, a.agent))
-  assert.equal(h.delegateCalls.length, 0, 'original tool must not run when elevated directly')
-  assert.equal(h.shellCalls.length, 1)
-  const spec = h.shellCalls[0]
-  assert.equal(spec.command, 'node build --prod')
-  assert.equal(spec.sandboxPolicy.mode, 'danger-full-access')
-  assert.deepEqual(spec.dshEnv, { DSH_TEST: '1' })
-  assert.equal(res.kind, 'foreground')
-  assert.equal(res.cwd, h.ws)
-  assert.equal(res.stdout.text, 'ok-out')
-  assert.equal(res.stderr.truncated, false)
+test('ask policy: allow match calls native definition.execute with sandbox_permissions, grant auto-approves via real PolicyController, cleans grant', async t => {
+  const h = makeHarness(t, { approvalPolicy: 'ask' })
+  let seenArgs
+  let approvalOutcome
+  const nativeExecute = async (elevatedArgs, exec) => {
+    seenArgs = elevatedArgs
+    approvalOutcome = await h.policy.handleApprovalRequest(
+      {
+        agent: h.agent,
+        toolName: exec.name,
+        callId: exec.callId,
+        reason: `escalate sandbox to ${elevatedArgs.sandbox_permissions}: test`,
+      },
+      async () => 'rejected',
+    )
+    assert.equal(approvalOutcome, 'allowed-once')
+    return canonicalOk()
+  }
+
+  const args = { command: 'node build --prod', description: 'b' }
+  const { out, nextCalled, callId } = await h.invoke('pwsh', args, { nativeExecute })
+  assert.equal(nextCalled, false, 'listener intercepts rather than delegating')
+  assert.equal(out.isError, false)
+  assert.deepEqual(out.value, canonicalOk())
+  assert.equal(seenArgs.command, 'node build --prod')
+  assert.equal(seenArgs.sandbox_permissions, 'danger-full-access')
+  assert.equal(typeof seenArgs.justification, 'string')
+  assert.equal(h.shellCalls.length, 0, 'Path A reuses native tool body, not direct shell')
+
+  // Grant must be removed after call settles: a fresh approval with same callId cannot ride on it
+  // (pending entry still exists with sandboxPermissions undefined).
+  const second = await h.policy.handleApprovalRequest(
+    { agent: h.agent, toolName: 'pwsh', callId, reason: 'escalate sandbox to danger-full-access: again' },
+    async () => 'rejected',
+  )
+  assert.equal(second, 'rejected')
 })
 
-test('bash allow rule also elevates bash wrapper, and clean compound segments both matching allow work', async t => {
-  const h = makeHarness(t, { permissionJson: { permissions: { allow: ['Bash(echo:*)', 'Bash(ls:*)'] } } })
-  const a = h.makeAgent('a1')
-  h.elevator.syncAgent(a.agent)
-  const wrapper = a.scopedMap.get('bash')
-  const args = { command: 'echo hi && ls -la', description: 'two' }
-  const res = await wrapper.execute(args, execFor('bash', args, a.agent))
+test('never policy: allow match runs elevated shell+jobs lifecycle without touching approval', async t => {
+  const h = makeHarness(t, { approvalPolicy: 'never' })
+  let nativeCalled = 0
+  const { out, nextCalled } = await h.invoke(
+    'pwsh',
+    { command: 'node build', description: 'b' },
+    { nativeExecute: async () => { nativeCalled++; return canonicalOk() } },
+  )
+  assert.equal(nextCalled, false)
+  assert.equal(nativeCalled, 0)
+  assert.equal(out.value.kind, 'foreground')
+  assert.equal(h.jobs.started.length, 1)
   assert.equal(h.shellCalls.length, 1)
-  assert.equal(res.kind, 'foreground')
-  assert.equal(h.delegateCalls.length, 0)
+  assert.equal(h.shellCalls[0].sandboxPolicy.mode, 'danger-full-access')
+  assert.equal(h.jobs.removed.length, 1, 'settled foreground job removed from visible jobs')
 })
 
-test('non-matching, deny/ask veto, explicit sandbox_permissions, background, remote host, non-confining shell all delegate unchanged', async t => {
+test('never policy jobs promotion, cancel/abort, and no-jobs fallback preserve lifecycle shapes', async t => {
+  // Promotion on timeout
+  const hProm = makeHarness(t, { approvalPolicy: 'never' })
+  hProm.jobs.behavior.status = 'running'
+  const rProm = await hProm.invoke('pwsh', { command: 'node build', description: 'b' })
+  assert.equal(rProm.out.value.kind, 'promoted')
+  assert.equal(rProm.out.value.jobId, 'pwsh-fake1')
+  assert.ok(String(rProm.out.value.output).includes('partial-output'))
+  assert.equal(hProm.jobs.removed.length, 0, 'promoted background job stays registered')
+  assert.equal(hProm.jobs.killed.length, 0, 'promoted job is not killed at timeout')
+
+  // Caller abort during wait -> kill + remove + AbortError
+  const hAbort = makeHarness(t, { approvalPolicy: 'never' })
+  hAbort.jobs.behavior.waitReject = true
+  await assert.rejects(
+    hAbort.invoke('pwsh', { command: 'node build', description: 'b' }),
+    err => err && err.name === 'AbortError',
+  )
+  assert.equal(hAbort.jobs.killed.length, 1)
+  assert.equal(hAbort.jobs.removed.length, 1)
+
+  // No jobs service -> bounded foreground shell.execute with caller signal
+  const hNoJobs = makeHarness(t, { approvalPolicy: 'never', jobs: null })
+  const rNoJobs = await hNoJobs.invoke('pwsh', { command: 'node build', description: 'b' })
+  assert.equal(rNoJobs.out.value.kind, 'foreground')
+  assert.equal(hNoJobs.shellCalls.length, 1)
+  assert.ok(hNoJobs.shellCalls[0].signal instanceof AbortSignal)
+
+  // Jobs admission refused at start -> bounded foreground fallback (never partially run twice)
+  const refusingJobs = makeFakeJobs()
+  refusingJobs.start = () => { throw new Error('admission limit reached') }
+  const hRef = makeHarness(t, { approvalPolicy: 'never', jobs: refusingJobs })
+  const rRef = await hRef.invoke('pwsh', { command: 'node build', description: 'b' })
+  assert.equal(rRef.out.value.kind, 'foreground')
+  assert.equal(hRef.shellCalls.length, 1)
+  assert.equal(hRef.shellCalls[0].onExpiry, undefined)
+})
+
+test('Path A pre-spawn escalation rejection falls back to Path B, while ordinary tool errors are NOT re-run', async t => {
+  const hRej = makeHarness(t, { approvalPolicy: 'ask' })
+  const rRej = await hRej.invoke('pwsh', { command: 'node build', description: 'b' }, {
+    nativeExecute: async () => { throw Object.assign(new Error('rejected'), { code: 'SANDBOX_ESCALATION_REJECTED' }) },
+  })
+  assert.equal(rRej.out.isError, false)
+  assert.equal(hRej.shellCalls.length, 1, 'fell back to Path B once')
+  assert.equal(hRej.shellCalls[0].sandboxPolicy.mode, 'danger-full-access')
+
+  const hErr = makeHarness(t, { approvalPolicy: 'ask' })
+  await assert.rejects(
+    hErr.invoke('pwsh', { command: 'node build', description: 'b' }, {
+      nativeExecute: async () => { throw new Error('ToolArgsError: bad args') },
+    }),
+    /ToolArgsError: bad args/,
+  )
+  assert.equal(hErr.shellCalls.length, 0, 'must NOT re-run after non-escalation failure')
+})
+
+test('all fallback conditions delegate via next() and record exact fallback reason in diagnostics', async t => {
   const h = makeHarness(t, {
     permissionJson: { permissions: { allow: ['Bash(node build:*)', 'Bash(echo:*)'], ask: ['Bash(echo ask*)'] } },
   })
-  const a = h.makeAgent('a1')
-  h.elevator.syncAgent(a.agent)
-  const wrapper = a.scopedMap.get('pwsh')
 
-  const cases = [
-    { command: 'npm test', description: 'other' }, // no allow match
-    { command: 'echo ask-me', description: 'ask' }, // ask veto
-    { command: 'node build 2>&1', description: 'redir' }, // redirect disqualifies auto allow
-    { command: 'node build', sandbox_permissions: 'danger-full-access', justification: 'explicit', description: 'explicit' },
-    { command: 'node build', run_in_background: true, description: 'bg' },
+  const fallbackCases = [
+    ['pwsh', { command: 'npm test', description: 'x' }, {}, 'command does not match allow'],
+    ['pwsh', { command: 'echo ask', description: 'x' }, {}, 'command does not match allow'],
+    ['pwsh', { command: 'node build 2>&1', description: 'x' }, {}, 'command does not match allow'],
+    ['pwsh', { command: 'node build', sandbox_permissions: 'danger-full-access', justification: 'j', description: 'x' }, {}, 'explicit sandbox_permissions'],
+    ['pwsh', { command: 'node build', run_in_background: true, description: 'x' }, {}, 'run_in_background=true'],
+    ['pwsh', { command: 'node build', description: 'x' }, { host: { id: 'remote-1' } }, 'remote exec.host'],
   ]
-  for (const args of cases) {
-    const res = await wrapper.execute(args, execFor('pwsh', args, a.agent))
-    assert.equal(res.delegated, true, JSON.stringify(args))
+  for (const [toolName, args, opts, reasonFragment] of fallbackCases) {
+    const r = await h.invoke(toolName, args, opts)
+    assert.equal(r.nextCalled, true, `${reasonFragment} should delegate`)
+    assert.equal(r.out.content[0].text, 'native-next')
+    const diag = h.elevator.getDiagnostics()
+    const entry = diag.agents.find(a => a.sessionId === h.agent.session.id)
+    assert.ok(entry.lastReason.includes(reasonFragment), `lastReason "${entry.lastReason}" should contain "${reasonFragment}"`)
   }
-  const remoteExec = execFor('pwsh', { command: 'node build', description: 'r' }, a.agent)
-  const resRemote = await wrapper.execute({ command: 'node build', description: 'r' }, { ...remoteExec, host: { id: 'remote-1' } })
-  assert.equal(resRemote.delegated, true)
-  assert.equal(h.shellCalls.length, 0, 'none of the delegated cases should call shell directly')
-  assert.equal(h.delegateCalls.length, cases.length + 1)
+  assert.equal(h.shellCalls.length, 0)
+  assert.equal(h.jobs.started.length, 0)
 
-  // Configuration and environment-level opt-outs.
+  // Non-wider target mode delegates
+  const hW = makeHarness(t, { standingMode: 'workspace-write', options: { allowTargetMode: 'workspace-write' } })
+  assert.equal((await hW.invoke('pwsh', { command: 'node build' })).nextCalled, true)
+
+  // Non-confining shell delegates
+  const hNc = makeHarness(t, { shellSandboxMode: undefined })
+  assert.equal((await hNc.invoke('pwsh', { command: 'node build' })).nextCalled, true)
+
+  // Config disabled: attach listener still present but delegates, diagnostics enabled=false
   const hOff = makeHarness(t, { options: { elevateAllowedCommands: false } })
-  const aOff = hOff.makeAgent('a1')
-  hOff.elevator.syncAgent(aOff.agent)
-  assert.equal(aOff.scopedMap.has('pwsh'), false, 'no wrapper installed when feature disabled')
+  assert.equal((await hOff.invoke('pwsh', { command: 'node build' })).nextCalled, true)
+  assert.equal(hOff.elevator.getDiagnostics().enabled, false)
 
-  const hNoConfine = makeHarness(t, { shellSandboxMode: undefined })
-  const aNc = hNoConfine.makeAgent('a1')
-  hNoConfine.elevator.syncAgent(aNc.agent)
-  const wNc = aNc.scopedMap.get('pwsh')
-  const rNc = await wNc.execute({ command: 'node build', description: 'x' }, execFor('pwsh', { command: 'node build' }, aNc.agent))
-  assert.equal(rNc.delegated, true)
-  assert.equal(hNoConfine.shellCalls.length, 0)
-
-  const hFull = makeHarness(t, { standingMode: 'danger-full-access' })
-  const aF = hFull.makeAgent('a1')
-  hFull.elevator.syncAgent(aF.agent)
-  const rF = await aF.scopedMap.get('pwsh').execute(
-    { command: 'node build', description: 'x' },
-    execFor('pwsh', { command: 'node build' }, aF.agent),
-  )
-  assert.equal(rF.delegated, true)
+  // Non-shell tool delegates without touching diagnostics
+  assert.equal((await h.invoke('read', { file_path: 'a' })).nextCalled, true)
 })
 
-test('allowTargetMode workspace-write only applies to strictly wider standing mode (read-only yes, workspace-write delegates)', async t => {
-  const hRo = makeHarness(t, { standingMode: 'read-only', options: { allowTargetMode: 'workspace-write' } })
-  const a1 = hRo.makeAgent('a1')
-  hRo.elevator.syncAgent(a1.agent)
-  await a1.scopedMap.get('pwsh').execute(
-    { command: 'node build', description: 'x' },
-    execFor('pwsh', { command: 'node build' }, a1.agent),
-  )
-  assert.equal(hRo.shellCalls.length, 1)
-  assert.equal(hRo.shellCalls[0].sandboxPolicy.mode, 'workspace-write')
+test('attach failure is recorded in hookError and surfaced in /workspace-permission status text', async t => {
+  const h = makeHarness(t, {})
+  h.elevator.dispose()
 
-  const hWw = makeHarness(t, { standingMode: 'workspace-write', options: { allowTargetMode: 'workspace-write' } })
-  const a2 = hWw.makeAgent('a2')
-  hWw.elevator.syncAgent(a2.agent)
-  const r = await a2.scopedMap.get('pwsh').execute(
-    { command: 'node build', description: 'x' },
-    execFor('pwsh', { command: 'node build' }, a2.agent),
-  )
-  assert.equal(r.delegated, true)
-  assert.equal(hWw.shellCalls.length, 0)
-})
-
-test('original tool looked up dynamically from root (no self-recursion, handles tool replacement, tools/change cleanup)', async t => {
-  const h = makeHarness(t)
-  const a1 = h.makeAgent('a1')
-  h.elevator.syncAgent(a1.agent)
-  const w1 = a1.scopedMap.get('pwsh')
-  // Simulate scoped lookup returning wrapper for pwsh: wrapper still calls root original, not itself.
-  assert.notEqual(w1, h.globalTools.get('pwsh'))
-
-  // Replace global original (e.g. tool-pwsh swaps job-backed variant) -> handleToolsChange refreshes wrapper.
-  const newOrig = h.makeOrigTool('pwsh')
-  h.globalTools.set('pwsh', newOrig)
-  h.elevator.handleToolsChange()
-  const w2 = a1.scopedMap.get('pwsh')
-  assert.notEqual(w1, w2, 'wrapper refreshed when original definition changes')
-  assert.equal(w2.description, newOrig.description)
-
-  // Remove global original -> wrapper removed from scoped agent so we never invent tools.
-  h.globalTools.delete('pwsh')
-  h.elevator.handleToolsChange()
-  assert.equal(a1.scopedMap.has('pwsh'), false)
-  assert.ok(a1.disposedCount() >= 1)
-
-  // Agent without ctx doesn't throw.
-  h.elevator.syncAgent({ id: 'noctx', session: { id: 's-nc', header: {} } })
-})
-
-test('detachAgent / dispose release scoped registrations; aborted shell result throws AbortError', async t => {
-  const h = makeHarness(t)
-  const a = h.makeAgent('a1')
-  h.elevator.syncAgent(a.agent)
-  assert.equal(a.scopedMap.size, 2)
-  h.elevator.detachAgent(a.agent)
-  assert.equal(a.scopedMap.size, 0)
-
-  const h2 = makeHarness(t)
-  const a2 = h2.makeAgent('a2')
-  h2.elevator.syncAgent(a2.agent)
-  h2.setShellResult({
-    exitCode: null, signal: 'SIGTERM', timedOut: false, aborted: true, timeoutMs: 60000,
-    stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false },
+  // Create a fresh elevator with failing ctx.on
+  const failing = new AllowedElevator({
+    options: h.elevator.getDiagnostics().enabled ? resolveOptions({ windowsAclGrants: false }) : resolveOptions({}),
+    logger: h.logger,
+    store: h.store,
+    policy: h.policy,
+    getTools: () => undefined,
+    getShell: () => undefined,
+    getJobs: () => undefined,
+    getApproval: () => undefined,
+    getSandboxPolicy: () => undefined,
+    getWorkingDirectory: () => undefined,
+    getShellEnv: () => undefined,
+    getWorkspaceRoot: () => h.ws,
+    getPermissionFile: r => path.join(r, '.dsh', 'permission.json'),
   })
-  await assert.rejects(
-    a2.scopedMap.get('pwsh').execute(
-      { command: 'node build', description: 'x' },
-      execFor('pwsh', { command: 'node build' }, a2.agent),
-    ),
-    err => err && err.name === 'AbortError',
+  failing.attach({ on() { throw new Error('boom hook registration failed') } })
+  assert.equal(failing.getDiagnostics().hookActive, false)
+  assert.ok(failing.getDiagnostics().hookError.includes('boom hook registration failed'))
+
+  const cmd = createPermissionCommand({
+    options: resolveOptions({ windowsAclGrants: false }),
+    logger: h.logger,
+    store: h.store,
+    grants: {
+      resolveWorkspaceRoot: () => h.ws,
+      permissionFileForRoot: (r) => path.join(r, '.dsh', 'permission.json'),
+      getSessionState: () => ({ report: [] }),
+      syncForAgent: async () => {},
+    },
+    getSandboxPolicy: () => ({ resolve: () => ({ mode: 'workspace-write', workspaceRoot: h.ws }), registerWritableRoot: () => () => {} }),
+    getApproval: () => ({ overrideOf: () => 'ask' }),
+    getWorkingDirectory: () => ({ get: () => h.ws }),
+    getElevationDiagnostics: () => failing.getDiagnostics([{ id: 'a1', session: h.agent.session }]),
+  })
+  const res = await cmd.handler({ agent: { id: 'a1', session: h.agent.session }, rawInput: '/workspace-permission status' })
+  assert.equal(res.kind, 'success')
+  assert.ok(res.text.includes('拦截挂载：失败（未生效） — 原因：boom hook registration failed'), res.text)
+  failing.dispose()
+})
+
+test('diagnostics track elevated count, last error and live bash/pwsh visibility', async t => {
+  const h = makeHarness(t, { approvalPolicy: 'never' })
+  await h.invoke('pwsh', { command: 'node build' })
+  const diag = h.elevator.getDiagnostics([h.agent])
+  assert.equal(diag.hookActive, true)
+  assert.equal(diag.agents.length, 1)
+  assert.equal(diag.agents[0].covered, true)
+  assert.equal(diag.agents[0].pwshTool, '可见')
+  assert.equal(diag.agents[0].elevatedCount, 1)
+  assert.equal(diag.agents[0].lastDecision, 'elevated-shell-jobs')
+
+  h.elevator.onAgentDisposed(h.agent.session)
+  assert.equal(h.elevator.getDiagnostics([h.agent]).agents[0].elevatedCount, 0)
+})
+
+test('PolicyController grant validation rejects mismatched mode/session/tool and allows exact match', async t => {
+  const h = makeHarness(t)
+  const args = { command: 'node build' }
+  await h.policy.handlePreExecute(
+    { callId: 'c-grant', name: 'pwsh', arguments: args, agent: h.agent },
+    async () => ({ kind: 'allow' }),
   )
+  h.policy.grantAutoElevation('c-grant', 'danger-full-access', 'pwsh', h.agent.session.id)
+  const ask = (over = {}) => h.policy.handleApprovalRequest({
+    agent: h.agent, toolName: 'pwsh', callId: 'c-grant',
+    reason: 'escalate sandbox to danger-full-access: x', ...over,
+  }, async () => 'rejected')
+
+  assert.equal(await ask({ toolName: 'bash' }), 'rejected')
+  assert.equal(await ask({ reason: 'escalate sandbox to workspace-write: x' }), 'rejected')
+  assert.equal(await ask({ agent: { session: { id: 'other-session', header: {} } } }), 'rejected')
+  assert.equal(await ask(), 'allowed-once')
+  // non-matching command not in allow must still be rejected even with grant
+  h.policy.clear()
 })
 
 test('toCanonicalForeground mirrors canonical foreground schema keys', () => {

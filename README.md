@@ -9,7 +9,7 @@
 读取工作区 `<工作区>/.dsh/permission.json`（格式参考 Claude Code `settings.json` 的 `permissions`），在 DSH 沙盒模式下：
 
 - **`additionalDirectories`**：让 `workspace-write` 模式下直接写入工作区外指定目录，无需提权（Windows 默认通过 DSH 自带 `AclWriteGrant` 同时让沙箱内 `pwsh`/`bash` 子进程可写）。
-- **`allow` 中的命令规则（给子进程提权）**（如 `Bash(npm run build:*)`）：前台调用命中 `allow` 时，插件在每个 Agent 作用域包装 shell 工具，直接通过官方 `ctx.shell` 让子进程以 `allowTargetMode`（默认 `danger-full-access`）运行——不弹审批（`approval` 为 `ask` 或 `never` 均生效），模型正常干净调用即可、无需手动传 `sandbox_permissions`。对模型显式传 `sandbox_permissions` 或后台任务等路径，仍保留 `approval=ask` 下的提权自动批准兜底（写 DSH 审批审计日志）。命中口径与 `workspace-permission-tool-call` 技能一致：所有复合子段各自命中 `allow`、不碰 `deny`/`ask`、不含引号外 `>`/`<`（含 `2>&1`）或后台 `&`、无 `` ` ``/`$(`、引号闭合；`deny`/`ask` 始终优先。
+- **`allow` 中的命令规则（给子进程提权）**（如 `Bash(npm run build:*)`）：前台调用命中 `allow` 时，插件通过一个全局 `tools/execute` 监听器（不改工具注册项，对现有/新建 Agent 与热重载都立即生效）让子进程以 `allowTargetMode`（默认 `danger-full-access`）运行——不弹人工审批（`approval` 为 `ask` 或 `never` 均生效），且保留原生 job 注册、超时转后台、`job_output` 增量输出、`job_kill` 与取消清理语义（`ask` 下直接调用原生工具体并用一次性授权自动批准其内部提权审批、写 DSH 审批审计日志；`never` 下用 `ctx.jobs`+`ctx.shell` 实现等价 job 生命周期）。模型正常干净调用即可、无需手动传 `sandbox_permissions`。对模型显式传 `sandbox_permissions` 或后台任务等路径，仍保留原有语义与 `approval=ask` 提权自动批准兜底。命中口径与 `allowsEscalation` 简单字符串匹配一致：所有复合子段各自命中 `allow`、不碰 `deny`/`ask`、不含引号外 `>`/`<`（含 `2>&1`）或后台 `&`、无 `` ` ``/`$(`、引号闭合；`deny`/`ask` 始终优先。挂载状态与各 Agent 最近一次提权/回退原因可在 `/workspace-permission` 查看。
 - **`deny` / `ask`**：硬拒绝（`ctx.tools.guard`）与执行前询问（`tools/pre-execute`），优先级 **`deny` > `ask` > `allow`**。
 
 ### 1. 配置文件示例（`<workspace>/.dsh/permission.json`）
@@ -33,11 +33,9 @@
 
 也兼容不带 `permissions` 外层的顶层写法，推荐使用上面的标准 `permissions` 外层。
 
-### 内置轻量技能 `workspace-permission-edit` 与 `workspace-permission-tool-call`
+### 提示词快照（不注册任何技能）
 
-插件内置两个轻量技能（各一个 `SKILL.md`，注册到 DSH `skills` 服务，**不往工作区写任何 skill 文件**，统一由行配置 `enableSkill` 控制）：
-- `workspace-permission-edit`：辅助创建或修改 `permission.json`（尊重弹窗确认、先读后改、格式与 `${VAR}` 速查、写后跑只读校验脚本确认格式通过）。
-- `workspace-permission-tool-call`：在调用被 `allow` 覆盖的 shell 命令时按需加载，正文仅两条精简原则——先 `read` 权限文件按规则形式写 `command`，以及保持命令干净（用 `workdir` 换目录、不加 `cd &&`/套壳/管道/`2>&1` 等包装），让模型自己推断匹配细节。
+插件不再内置或注册任何技能。系统提示词通过 `systemPrompt.section` 注入一段固定的权限列表说明（可由行配置 `promptHint: false` 关闭），并通过 `systemPrompt.context` 按当前工作区最新生效规则输出 `<dsh-workspace-permission-command-list>` 的 Markdown 完整快照（含 `## allow`、`## ask`、`## deny` 三节，条目为 `- tool | mode: command`）。每次模型请求前 DSH 会自动按内容去重：值不变不追加，值变在对话尾部追加新快照，压缩后若旧快照被折叠也会自动补发最新完整列表。命令匹配保持简单字符串匹配，并支持 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳剥壳后按内层命令匹配。
 
 ### 权限文件本身的保护（内置规则，始终开启）
 
@@ -61,6 +59,7 @@
 - `/workspace-permission validate [路径]` — **只读校验**磁盘当前文件（不改生效规则）：
   - 无参校验当前会话工作区的 `.dsh/permission.json`；也可传 `permission.json` 文件路径（带空格用英文引号包裹）、工作区目录（自动找 `.dsh/permission.json`）或 `.dsh` 目录。
   - 首行输出 `✅ 配置格式正确（0 个错误，N 个警告）` 或 `❌ 配置格式不正确（M 个错误，N 个警告）`，按 `[permissions.allow[0]]` 等字段路径逐条列出全部错误和警告；有错时或全空模板时附示例 JSON。
+- `/workspace-permission edit [修改要求]` — 不带参数查看当前权限文件内容与用法；带自然语言修改要求时交给模型编辑（文件写入仍弹用户确认，改后跑只读校验脚本）。
 - `/workspace-permission` — 查看当前会话生效状态、沙箱模式、生效审批策略、规则列表、`additionalDirectories` 每条展开与授权结果（含跳过原因、ACL 后端状态）与配置诊断（放在列表上方）。
 - `/workspace-permission reload` — 立即重读磁盘文件并刷新授权/ACL（若有错误，首行会明确提示错误数或正在沿用 `last-good` 旧规则）。
 
@@ -96,7 +95,7 @@ npm run validate -- "D:\path\to\workspace"
 Reads `<workspace>/.dsh/permission.json` (Claude Code-style `permissions`) to relax sandbox restrictions per workspace.
 
 - **`additionalDirectories`**: direct writes outside the workspace in `workspace-write` mode without escalation (`registerWritableRoot` for harness file tools and POSIX sandboxes; on Windows also `AclWriteGrant` for sandboxed `pwsh`/`bash` subprocesses by default via `windowsAclGrants: true`).
-- **`allow` command rules (child-process elevation)** (`Bash(...)`, `Pwsh(...)`): on foreground shell calls whose clean `command` matches `allow` (`allowsEscalation` rules: every compound segment matches an `allow` rule for that tool, no `deny`/`ask` match, no unquoted `>`/`<` including `2>&1` or background `&`, no backtick/`$(`, balanced quotes), the plugin shadows `bash`/`pwsh` per Agent scope and runs the child process via DSH's own `ctx.shell` with `sandboxPolicy.mode = allowTargetMode` (default `'danger-full-access'`, applied only when strictly wider than the standing mode). No approval prompt is involved — works under both `approval: ask` and `approval: never`, with unchanged tool schema and output rendering (bounded foreground timeout via executor deadline, not promoted to jobs). Model should call normally WITHOUT `sandbox_permissions`. Fallbacks that still run the original tool path: explicit `sandbox_permissions` from the model (where `approval: ask` escalation auto-approval via `approval/request` remains as backstop, writing native audit events), `run_in_background: true`, remote `exec.host`, non-confining shell, or non-wider target mode. `deny` and `ask` always take precedence.
+- **`allow` command rules (child-process elevation)** (`Bash(...)`, `Pwsh(...)`): on foreground shell calls whose clean `command` matches `allow` (`allowsEscalation` rules: every compound segment matches an `allow` rule for that tool, no `deny`/`ask` match, no unquoted `>`/`<` including `2>&1` or background `&`, no backtick/`$(`, balanced quotes), a single global `tools/execute` around-dispatch listener elevates the child process to `allowTargetMode` (default `'danger-full-access'`, applied only when strictly wider than the standing mode) while keeping native job registration, timeout promotion to background jobs, `job_output` incremental output, `job_kill`, cancellation and process-tree cleanup. It never replaces tool registrations, so existing Agents, new Agents and in-flight `ToolStep`s across hot reload all keep working. Under `approval: ask` it invokes the native tool body with a one-shot `PolicyController` escalation grant auto-approved by our `approval/request` listener (no prompt, native audit log written, native job lifecycle 100% reused). Under `approval: never` (or a pre-spawn `SANDBOX_ESCALATION_REJECTED`/`UNAVAILABLE` fallback) it runs `ctx.shell` with `sandboxPolicy.mode = allowTargetMode` wrapped in an equivalent `ctx.jobs` foreground/promotion lifecycle. Model should call normally WITHOUT `sandbox_permissions`. Fallbacks that run the original path unchanged: explicit `sandbox_permissions` from the model (with `approval: ask` auto-approval still as backstop), `run_in_background: true`, remote `exec.host`, non-confining shell, or non-wider target mode. `deny` and `ask` always take precedence. Hook mount status and per-Agent last decision/fallback reason are shown by `/workspace-permission` (`status`).
 - **Precedence**: `deny` (`ctx.tools.guard` + pre-execute backstop) > `ask` (`tools/pre-execute`, respects downstream decisions) > `allow`.
 
 ### Format & environment variables
@@ -147,11 +146,9 @@ npm run validate -- "D:\path\to\workspace"   # from the plugin directory
 
 Windows `AclWriteGrant` writes a Low integrity label on target trees (first grant on large trees propagates inheritance); official `revokeWrite` does not fully restore a NULL DACL. ACL safety skips (file tools still get writable roots): filesystem root, `os.tmpdir()` itself or its ancestors, and `dsh-*` directories directly under `os.tmpdir()`. Refcounts are keyed by `(writeSid, canonicalDir)` so grants are only revoked when the last holder releases. Disabling/uninstalling the plugin releases all `registerWritableRoot` registrations, revokes its refcounted ACL grants, and closes watchers (leaving DSH's own workspace ACEs untouched). Only use broad rules in workspaces you trust.
 
-## Bundled lightweight skills `workspace-permission-edit` and `workspace-permission-tool-call`
+## Prompt snapshot (no bundled skills)
 
-The plugin ships two small `SKILL.md` files (no helper scripts or reference folders), registered on activation via `ctx.skills.register` (**never writing skill files into your workspace `.dsh/skills`**, both removed on disable, both controlled by `enableSkill`):
-- **`workspace-permission-edit`**: loaded when the agent creates or edits `permission.json` — covers confirmation rules, format & `${VAR}` syntax, and running the injected read-only validator script after writing until exit `0`.
-- **`workspace-permission-tool-call`**: loaded when the agent invokes commands covered by `allow` rules — intentionally just two short principles (`read` the file to match the `allow` rule form and tool scope; keep `command` clean using `workdir` instead of `cd &&` and avoiding shell wrappers/pipes/`2>&1` that break string matching), letting the model infer the rest.
+The plugin no longer ships or registers any skills. A fixed rule-format guide is injected via `systemPrompt.section` (disabled by `promptHint: false`), and the current workspace's effective shell rules are injected as a complete Markdown snapshot `<dsh-workspace-permission-command-list>` (sections `## allow`, `## ask`, `## deny`) via `systemPrompt.context`. DSH deduplicates unchanged snapshots, appends only on change, and restores them after compaction. Command matching is simple string matching with unwrapping for the four wrapper prefixes `cmd /c`, `bash -c`, `sh -c`, `pwsh -Command`.
 
 ## Row configuration (`cordis.patch.yml`)
 
@@ -163,8 +160,7 @@ The plugin ships two small `SKILL.md` files (no helper scripts or reference fold
     bashMatchesPwsh: true      # Bash(...) rules also match pwsh (default true)
     watchIntervalMs: 800       # file stat polling interval, 200..60000 ms (default 800)
     fileMaxBytes: 262144       # max permission.json bytes (default 256 KiB)
-    promptHint: true           # static system prompt hint section (default true)
-    enableSkill: true          # register both bundled skills (default true)
+    promptHint: true           # static system prompt rule-format section (default true)
     elevateAllowedCommands: true # child-process auto elevation for foreground allow-matching commands (default true)
     allowTargetMode: danger-full-access # sandbox mode elevated allow child processes run in (default danger-full-access; or workspace-write)
 ```

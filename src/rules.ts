@@ -417,7 +417,55 @@ function commandRuleHits(rule: CompiledRule, command: string, segments: readonly
   for (const seg of segments) {
     if (seg !== '' && rule.testCommand(seg)) return true
   }
+  const unwrapped = unwrapShellCommand(command)
+  if (unwrapped !== command.trim()) {
+    if (rule.testCommand(unwrapped)) return true
+    for (const seg of splitCommand(unwrapped).segments) {
+      if (seg !== '' && rule.testCommand(seg)) return true
+    }
+  }
   return false
+}
+
+const SHELL_WRAPPER_RES: RegExp[] = [
+  /^cmd\s+\/c\s+([\s\S]+)$/i,
+  /^bash\s+-c\s+([\s\S]+)$/i,
+  /^sh\s+-c\s+([\s\S]+)$/i,
+  /^pwsh\s+-command\s+([\s\S]+)$/i,
+]
+
+/**
+ * Unwrap up to 2 layers of the four supported shell wrapper prefixes only
+ * (`cmd /c`, `bash -c`, `sh -c`, `pwsh -Command`). Unbalanced or empty results
+ * are never unwrapped (fail closed).
+ */
+export function unwrapShellCommand(command: string): string {
+  let current = command.trim()
+  for (let depth = 0; depth < 2; depth++) {
+    let next: string | null = null
+    for (const re of SHELL_WRAPPER_RES) {
+      const m = re.exec(current)
+      if (!m) continue
+      const rest = (m[1] ?? '').trim()
+      if (rest === '') continue
+      const first = rest[0]
+      const last = rest[rest.length - 1]
+      if ((first === '"' || first === "'") && last === first && rest.length >= 2) {
+        const inner = rest.slice(1, -1).trim()
+        if (inner !== '' && !splitCommand(inner).unbalancedQuotes) {
+          next = inner
+          break
+        }
+      }
+      if (!splitCommand(rest).unbalancedQuotes) {
+        next = rest
+        break
+      }
+    }
+    if (next === null || next === current) break
+    current = next
+  }
+  return current
 }
 
 export interface RuleHit {
@@ -494,7 +542,7 @@ export function allowsEscalation(set: CompiledRuleSet, targets: ToolTargets): bo
   if (findDenyOrAsk(set, targets) !== null) return false
 
   if (targets.type === 'shell') {
-    const split = splitCommand(targets.command)
+    const split = splitCommand(unwrapShellCommand(targets.command))
     if (
       split.hasSubstitution ||
       split.unbalancedQuotes ||

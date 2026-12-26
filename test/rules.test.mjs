@@ -379,3 +379,62 @@ test('path rules resolve relative to workspaceRoot and respect target groups', (
   assert.equal(allowsEscalation(groups, patchEdit), true)
   assert.equal(allowsEscalation(writeOnly, patchEdit), false)
 })
+
+test('shell wrapper unwrapping supports ONLY the four specified prefixes (allow, deny, ask)', async () => {
+  const { unwrapShellCommand } = await import('../lib/rules.js')
+  const set = compileSet({
+    allow: ['Bash(cmake --build:*)', 'Bash(ls:*)'],
+    ask: ['Bash(git push:*)'],
+    deny: ['Bash(rm:*)'],
+  })
+
+  // Supported four prefixes unwrap to inner command and hit allow / ask / deny.
+  for (const wrapped of [
+    'cmd /c "cmake --build --preset win-debug"',
+    'bash -c "cmake --build --preset win-debug"',
+    "sh -c 'cmake --build --preset win-debug'",
+    'pwsh -Command "cmake --build --preset win-debug"',
+  ]) {
+    assert.equal(unwrapShellCommand(wrapped), 'cmake --build --preset win-debug', wrapped)
+    assert.equal(allowsEscalation(set, shellTargets('bash', wrapped)), true, `allow wrapped: ${wrapped}`)
+  }
+
+  // Nested wrapper up to 2 layers works.
+  const nested = 'bash -c "cmd /c cmake --build -j 4"'
+  assert.equal(allowsEscalation(set, shellTargets('bash', nested)), true)
+
+  // Unsupported wrapper forms are NOT unwrapped.
+  assert.equal(unwrapShellCommand('powershell -Command "cmake --build"'), 'powershell -Command "cmake --build"')
+  assert.equal(unwrapShellCommand('pwsh -c "cmake --build"'), 'pwsh -c "cmake --build"')
+  assert.equal(unwrapShellCommand('cmd.exe /c "cmake --build"'), 'cmd.exe /c "cmake --build"')
+  for (const unsupported of [
+    'powershell -Command "cmake --build"',
+    'pwsh -c "cmake --build"',
+    'cmd.exe /c "cmake --build"',
+  ]) {
+    assert.equal(allowsEscalation(set, shellTargets('bash', unsupported)), false, `must not unwrap: ${unsupported}`)
+  }
+
+  // Unbalanced inner quotes never unwrap.
+  const q = String.fromCharCode(34)
+  const bad = 'bash -c ' + q + 'a ' + q + ' b ' + q
+  assert.equal(unwrapShellCommand(bad), bad)
+
+  // Non-wrapper commands containing wrapper text are not unwrapped.
+  assert.equal(allowsEscalation(set, shellTargets('bash', 'echo "bash -c x"')), false)
+
+  // Inner redirection / substitution still fails allow's simple guardrails.
+  assert.equal(allowsEscalation(set, shellTargets('bash', 'bash -c "cmake --build 2>&1"')), false)
+  assert.equal(allowsEscalation(set, shellTargets('bash', 'bash -c "cmake --build $(whoami)"')), false)
+
+  // ask inside supported wrapper triggers ask and vetoes allow auto elevation.
+  const askSet = compileSet({ allow: ['Bash(ls:*)'], ask: ['Bash(git push:*)'], deny: ['Bash(rm:*)'] })
+  const askWrapped = extractToolTargets('bash', { command: 'cmd /c "git push origin main"' })
+  assert.equal(findDenyOrAsk(askSet, askWrapped)?.kind, 'ask')
+  assert.equal(allowsEscalation(askSet, askWrapped), false)
+
+  // deny inside supported wrapper triggers hard deny.
+  const denyWrapped = extractToolTargets('bash', { command: 'bash -c "rm -rf /tmp/x"' })
+  assert.equal(findDenyOrAsk(askSet, denyWrapped)?.kind, 'deny')
+  assert.equal(allowsEscalation(askSet, denyWrapped), false)
+})

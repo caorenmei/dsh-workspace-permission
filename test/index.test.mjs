@@ -111,9 +111,9 @@ test('apply wires guard, events, command and prompt section, and cleans up on di
     assert.equal(typeof guardFn, 'function')
     assert.equal(registeredCommand?.name, 'workspace-permission')
     assert.equal(sections.length, 1)
-    assert.equal(sections[0].order, 1005)
+    assert.equal(sections[0].order, 1015)
     assert.equal(sections[0].interpolate, false)
-    assert.ok(sections[0].text.includes('permission.json'))
+    assert.ok(sections[0].text.includes('dsh-workspace-permission-command-list'))
 
     for (const evt of [
       'tools/pre-execute',

@@ -19,6 +19,8 @@ export interface AgentLike {
   readonly id?: string
   readonly session: SessionLike
   readonly ctx?: ContextLike | undefined
+  followup?(input: unknown): void
+  send?(input: unknown, target: string, wakeup: boolean): void
 }
 
 export interface ToolDefinitionLike {
@@ -32,6 +34,7 @@ export interface ToolExecutionLike {
   readonly name: string
   readonly arguments: unknown
   readonly agent?: AgentLike | undefined
+  readonly rootCallId?: string | undefined
   readonly host?: unknown | undefined
   readonly signal?: AbortSignal | undefined
 }
@@ -98,7 +101,7 @@ export interface ToolsServiceLike {
   guard(
     guard: (exec: ToolExecutionLike) => string | ToolGuardDenialLike | undefined,
   ): () => void
-  get?(name: string): ToolDefinitionLike | undefined
+  get?(name: string, scope?: unknown): ToolDefinitionLike | undefined
   register?(tool: ToolDefinitionLike): () => void
 }
 
@@ -139,6 +142,15 @@ export interface SkillsServiceLike {
 
 export interface SystemPromptServiceLike {
   section(section: PromptSectionLike): () => void
+  context?(context: {
+    readonly name: string
+    readonly order: number
+    readonly required?: boolean
+    readonly interpolate?: boolean
+    readonly text:
+      | string
+      | ((context: { readonly session?: SessionLike | undefined; readonly agent?: AgentLike | undefined }) => string)
+  }): () => void
   getSectionOrder?(name: string): number
 }
 

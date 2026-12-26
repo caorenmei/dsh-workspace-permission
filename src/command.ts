@@ -1,5 +1,9 @@
 import type { Options } from './config.js'
+import type { ElevationDiagnostics } from './elevate.js'
 import type { GrantCoordinator, DirGrantStatus } from './grants.js'
+import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import {
   inferWorkspaceRootForFile,
   resolveValidateTargetPath,
@@ -25,6 +29,7 @@ export interface CommandDeps {
   getApproval: () => ApprovalServiceLike | undefined
   getWorkingDirectory: (session: SessionLike) => WorkingDirectoryServiceLike | undefined
   getAclDiagnostics?: () => { loaded: boolean; failed: boolean; error?: string }
+  getElevationDiagnostics?: () => ElevationDiagnostics
   platform?: NodeJS.Platform
 }
 
@@ -95,7 +100,9 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
   lines.push(`工作区根目录：${wsRoot}`)
   lines.push(`加载状态：${sourceLabel(snapshot.source)}`)
   lines.push(`当前沙箱模式：${mode}（additionalDirectories 仅在 workspace-write 下授予写权限）`)
-  lines.push(`生效审批策略：${approvalPolicy}（never 下提权自动批准不生效）`)
+  lines.push(
+    `生效审批策略：${approvalPolicy}（never 下模型显式 sandbox_permissions 提权审批兜底被拒绝；命中 allow 的前台命令子进程自动提权在 ask/never 下均生效）`,
+  )
   if (platform === 'win32' && deps.getAclDiagnostics) {
     const diag = deps.getAclDiagnostics()
     if (!deps.options.windowsAclGrants) {
@@ -134,7 +141,7 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
 
   lines.push(
     '',
-    formatList('allow（命中时自动批准其沙箱提权申请）', snapshot.set.rawValid.allow),
+    formatList('allow（命中时自动批准提权申请并直接提权子进程）', snapshot.set.rawValid.allow),
     '',
     formatList('deny（硬拒绝，优先级最高）', snapshot.set.rawValid.deny),
     '',
@@ -159,8 +166,41 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
     }
   }
 
+  if (deps.getElevationDiagnostics) {
+    const ed = deps.getElevationDiagnostics()
+    lines.push('', '子进程自动提权（allow 命令）：')
+    lines.push(`  开关 / 目标模式：elevateAllowedCommands=${ed.enabled}，allowTargetMode=${ed.targetMode}`)
+    if (!ed.enabled) {
+      lines.push('  状态：已停用（命中 allow 的命令不会自动提权）')
+    } else if (ed.hookActive) {
+      lines.push(
+        '  拦截挂载：正常（tools/execute 监听器已挂载，统一覆盖所有现有及新建 Agent，无需逐 Agent 包装器）',
+      )
+    } else {
+      lines.push(`  拦截挂载：失败（未生效）${ed.hookError ? ` — 原因：${ed.hookError}` : ''}`)
+    }
+    if (ed.agents.length === 0) {
+      lines.push('  Agent 覆盖情况：当前未查询到存活或已记录的 Agent')
+    } else {
+      lines.push(`  Agent 提权覆盖与最近记录（${ed.agents.length}）：`)
+      for (const a of ed.agents) {
+        const shortId = a.sessionId.length > 24 ? `${a.sessionId.slice(0, 20)}…` : a.sessionId
+        lines.push(
+          `    - Agent ${shortId}：覆盖=${a.covered ? '已覆盖' : '未覆盖'}，bash=${a.bashTool}，pwsh=${a.pwshTool}，累计提权=${a.elevatedCount} 次`,
+        )
+        lines.push(
+          `      最近结果：${a.lastDecision}；说明/回退原因：${a.lastReason}${a.lastTargetMode ? `（目标模式 ${a.lastTargetMode}）` : ''}`,
+        )
+        if (a.lastTime) lines.push(`      最近时间：${a.lastTime}`)
+        if (a.lastError) lines.push(`      最近失败原因：${a.lastError}`)
+      }
+    }
+  }
+
   lines.push('', '常用子命令：')
+  lines.push('  /workspace-permission status           — 查看当前规则、目录授权与 allow 子进程提权覆盖诊断')
   lines.push('  /workspace-permission validate [路径]  — 直接读取磁盘文件做完整格式校验（只读，不影响生效规则）')
+  lines.push('  /workspace-permission edit [修改要求]  — 查看当前配置用法或交给模型编辑（写入仍弹用户确认）')
   lines.push('  /workspace-permission reload           — 立即重读文件并刷新目录授权与 ACL')
 
   return lines.join('\n')
@@ -171,8 +211,8 @@ export function createPermissionCommand(deps: CommandDeps): CommandDefinitionLik
   return {
     name: 'workspace-permission',
     description:
-      '查看、重载或校验工作区 .dsh/permission.json 权限配置（validate 校验格式，reload 立即重载）',
-    input: { hint: '[validate [路径] | reload]' },
+      '验证、编辑或重载工作区 .dsh/permission.json 权限配置（validate 验证、edit 编辑、reload 重载）',
+    input: { hint: '[validate [路径] | edit [修改要求] | reload]' },
     async handler(invocation): Promise<CommandResultLike> {
       try {
         const rawInput = typeof invocation.rawInput === 'string' ? invocation.rawInput : ''
@@ -225,6 +265,92 @@ export function createPermissionCommand(deps: CommandDeps): CommandDefinitionLik
           }
         }
 
+        if (sub === 'edit') {
+          const wsRoot = deps.grants.resolveWorkspaceRoot(invocation.agent.session)
+          const filePath = deps.grants.permissionFileForRoot(wsRoot)
+          const validatorScript = fileURLToPath(new URL('../scripts/validate-permission.mjs', import.meta.url))
+          let exists = false
+          let content = ''
+          let truncated = false
+          let readErr: string | undefined
+          try {
+            exists = fs.existsSync(filePath) && fs.statSync(filePath).isFile()
+            if (exists) {
+              const raw = fs.readFileSync(filePath, 'utf8')
+              const maxChars = 8192
+              if (raw.length > maxChars) {
+                content = raw.slice(0, maxChars)
+                truncated = true
+              } else {
+                content = raw
+              }
+            }
+          } catch (error) {
+            readErr = error instanceof Error ? error.message : String(error)
+          }
+          const currentBlock = readErr
+            ? `（读取失败：${readErr}）`
+            : exists
+              ? `${content}${truncated ? '\n…（内容较长已截断，仅展示前 8192 字符）' : ''}`
+              : '（文件当前不存在，尚未创建）'
+
+          if (rest === '') {
+            return {
+              kind: 'success',
+              text: [
+                '权限文件路径：' + filePath,
+                '',
+                '当前内容：',
+                currentBlock,
+                '',
+                '编辑用法：',
+                '  /workspace-permission edit 把 cmake --build 和 ninja 加进 allow',
+                '  /workspace-permission edit 把 git push 从 allow 移到 ask，禁止 rm -rf',
+                '  /workspace-permission edit 给 additionalDirectories 增加 ${SCCACHE_CACHE_DIR}',
+                '（不带参数只查看当前内容；带修改要求时交给模型用文件工具编辑，写入仍会请求你的确认。）',
+              ].join('\n'),
+            }
+          }
+
+          const agent = invocation.agent as unknown as {
+            followup?: (input: unknown) => void
+            send?: (input: unknown, target: string, wakeup: boolean) => void
+          }
+          if (typeof agent.followup !== 'function' && typeof agent.send !== 'function') {
+            return { kind: 'error', text: '当前环境不支持向模型投递编辑请求。' }
+          }
+
+          const messageText = [
+            '用户通过斜杠命令 /workspace-permission edit 发起权限文件编辑请求，请按要求修改权限文件。',
+            '',
+            `目标文件（仅此文件）：${filePath}`,
+            '当前磁盘内容：',
+            currentBlock,
+            '',
+            `用户的修改要求：${rest}`,
+            '',
+            '编辑约束与格式要求：',
+            '- 只修改上述权限文件，保留与本次修改无关的现有规则；文件不存在时可用 write 创建（父目录会自动创建）。',
+            '- 结构支持 permissions 包裹或顶层裸字段：allow（允许规则）、deny（硬拒绝规则）、ask（需确认规则）、additionalDirectories（额外可写目录数组）。规则优先级固定为 deny > ask > allow。',
+            '- 规则写法为 Tool(pattern)：支持 Bash（默认同时匹配 bash 与 pwsh）、Pwsh/PowerShell（仅 pwsh）、Read、Write、Edit；Write 只管新建、Edit 只管修改/删除/移动，二者互不交叉。命令模式 :* 为字面前缀匹配，否则 * 与 ? 为通配符；文件路径支持 **、*、? 和 ~（路径规则内不展开环境变量，相对路径相对工作区根目录解析）。',
+            '- additionalDirectories 支持 ${VAR} 环境变量（如 ${USERPROFILE} 回退用户目录，其它未设置或空值变量会暂时跳过并告警，不会展开成空路径）；目录只在 workspace-write 下获得写权限。',
+            '- 写入权限文件会通过文件工具弹用户确认：必须等待用户确认，若用户拒绝（或 approval=never 拒绝）必须停止并说明原因，绝不要用 bash/pwsh 等 shell 命令绕过确认写权限文件。',
+            `- 修改完成后必须执行只读校验命令并确认退出码为 0：node "${validatorScript}" "${filePath}"。若校验失败（退出码非 0）先修正再复验，通过后再向用户汇报修改内容与校验结果（插件文件监听会自动重载，也可提醒用户运行 /workspace-permission reload）。`,
+          ].join('\n')
+          const message = {
+            id: randomUUID(),
+            role: 'user' as const,
+            content: [{ type: 'text' as const, text: messageText }],
+            source: { kind: 'workspace-permission' },
+          }
+          if (typeof agent.followup === 'function') agent.followup(message)
+          else agent.send!(message, 'next-turn', true)
+          return {
+            kind: 'success',
+            text: '已将编辑请求与当前配置交给模型处理；模型写入权限文件时仍会请求你的确认。',
+          }
+        }
+
         if (sub === 'reload') {
           await deps.grants.syncForAgent(invocation.agent, { forceReload: true })
           const wsRoot = deps.grants.resolveWorkspaceRoot(invocation.agent.session)
@@ -242,8 +368,8 @@ export function createPermissionCommand(deps: CommandDeps): CommandDefinitionLik
 
         await deps.grants.syncForAgent(invocation.agent, { forceReload: false })
         const note =
-          sub !== ''
-            ? `未识别的子命令 "${sub}"，已显示当前状态。可用子命令：validate [路径]、reload。`
+          sub !== '' && sub !== 'status'
+            ? `未识别的子命令 "${sub}"，已显示当前状态。可用子命令：status、validate [路径]、reload。`
             : undefined
         return {
           kind: 'success',

@@ -2,10 +2,16 @@ import { AclGrantManager } from './acl.js'
 import { createPermissionCommand } from './command.js'
 import { resolveOptions } from './config.js'
 import { GrantCoordinator } from './grants.js'
-import { AllowedElevator, type ShellServiceLike } from './elevate.js'
+import {
+  AllowedElevator,
+  type ApprovalExecServiceLike,
+  type JobsRegistryLike,
+  type ShellServiceLike,
+  type WorkingDirectoryExecLike,
+} from './elevate.js'
 import { PolicyController } from './policy.js'
 import { PermissionStore } from './store.js'
-import { registerBundledSkills } from './skill.js'
+import { registerPromptContexts } from './prompt.js'
 import {
   asSandboxPolicyService,
   asToolsService,
@@ -17,7 +23,6 @@ import {
   type LoggerLike,
   type PreToolDecisionLike,
   type SessionLike,
-  type SkillsServiceLike,
   type SystemPromptServiceLike,
   type ToolExecutionLike,
   type WorkingDirectoryServiceLike,
@@ -25,15 +30,6 @@ import {
 
 export const name = 'workspace-permission'
 export const inject = ['sandboxPolicy', 'tools']
-
-const PROMPT_HINT_TEXT = [
-  'Workspace .dsh/permission.json rules may be active for this session:',
-  '- Directories listed in `additionalDirectories` (including `${VAR}` environment variables) are already writable in `workspace-write` mode; do not escalate solely to write to them. To create or edit `.dsh/permission.json` for the user, load the `workspace-permission-edit` skill.',
-  '- Foreground shell commands matching an `allow` rule run in a child process already elevated to `allowTargetMode` (default `danger-full-access`) — invoke them normally and do NOT pass `sandbox_permissions` manually (load `workspace-permission-tool-call` skill for clean matching command strings). Non-allow commands still run in the sandbox first.',
-  '- Rules in `deny` are always forbidden (even with escalation); never attempt to work around them. `read-only` mode never grants extra directory writes through this file.',
-  '- This plugin never creates `.dsh/permission.json` automatically; creating, editing, or deleting it via file tools always asks the user for confirmation (never auto-approved).',
-  '- Format lives under permissions.allow/deny/ask/additionalDirectories; suggest `/workspace-permission validate` to check format and `/workspace-permission reload` to apply changes immediately.',
-].join('\n')
 
 export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
   const ctx = rawCtx
@@ -78,13 +74,22 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
     options,
     logger,
     store,
-    getRootTools: () => asToolsService(ctx.get('tools')),
+    policy,
+    getTools: () => asToolsService(ctx.get('tools')),
     getShell: () => ctx.get('shell') as ShellServiceLike | undefined,
+    getJobs: () => {
+      const j = ctx.get('jobs') as JobsRegistryLike | undefined
+      return j && typeof j.start === 'function' ? j : undefined
+    },
+    getApproval: () => {
+      const ap = getApproval()
+      return ap as ApprovalExecServiceLike | undefined
+    },
     getSandboxPolicy: getSandboxPolicy,
     getWorkingDirectory: () => {
       const wd = ctx.get('workingDirectory') as { get?: unknown; ensure?: unknown } | undefined
       return wd && typeof wd.get === 'function'
-        ? (wd as unknown as import('./elevate.js').WorkingDirectoryExecLike)
+        ? (wd as unknown as WorkingDirectoryExecLike)
         : undefined
     },
     getShellEnv: () => {
@@ -102,6 +107,15 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
     const localDisposers: Array<() => void> = []
 
     try {
+      try {
+        const disposeElevator = elevator.attach(ctx)
+        localDisposers.push(disposeElevator)
+      } catch (error) {
+        logger.warn(
+          `[workspace-permission] failed to attach elevation listener: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+
       const tools = asToolsService(ctx.get('tools'))
       if (tools) {
         try {
@@ -130,13 +144,6 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
       ctx.on('agent/created', async (payload: { agent: AgentLike; signal?: AbortSignal }) => {
         if (!payload?.agent) return undefined
         try {
-          elevator.syncAgent(payload.agent)
-        } catch (error) {
-          logger.warn(
-            `[workspace-permission] elevation wrapper attach failed: ${error instanceof Error ? error.message : String(error)}`,
-          )
-        }
-        try {
           await grants.syncForAgent(payload.agent, {
             signal: payload.signal,
           })
@@ -150,17 +157,9 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
 
       ctx.on('agent/disposed', (payload: { agent: AgentLike }) => {
         if (!payload?.agent?.session) return
-        elevator.detachAgent(payload.agent)
+        elevator.onAgentDisposed(payload.agent.session)
         policy.onAgentDisposed(payload.agent.session)
         grants.releaseSession(payload.agent.session)
-      })
-
-      ctx.on('tools/change', () => {
-        try {
-          elevator.handleToolsChange()
-        } catch {
-          // never let housekeeping break tool registry notifications
-        }
       })
 
       ctx.on(
@@ -208,7 +207,6 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
         if (agentsService && typeof agentsService.list === 'function') {
           for (const existingAgent of agentsService.list()) {
             if (existingAgent?.session) {
-              try { elevator.syncAgent(existingAgent) } catch { /* ignore */ }
               void grants.syncForAgent(existingAgent).catch(() => {})
             }
           }
@@ -234,47 +232,39 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
               getApproval,
               getWorkingDirectory: session => getWdService(session),
               getAclDiagnostics: () => aclManager.getDiagnostics(),
+              getElevationDiagnostics: () => {
+                let liveAgents: AgentLike[] | undefined
+                try {
+                  const agentsService = ctx.get('agents') as { list?: () => AgentLike[] } | undefined
+                  if (agentsService && typeof agentsService.list === 'function') {
+                    liveAgents = agentsService.list()
+                  }
+                } catch {
+                  liveAgents = undefined
+                }
+                return elevator.getDiagnostics(liveAgents)
+              },
             }),
           )
           return typeof dispose === 'function' ? dispose : () => {}
         }, 'workspace-permission command')
       })
 
-      if (options.promptHint) {
-        ctx.inject(['systemPrompt'], (cctx: ContextLike) => {
-          cctx.effect(() => {
-            const sp = cctx.get('systemPrompt') as SystemPromptServiceLike | undefined
-            if (!sp || typeof sp.section !== 'function') return () => {}
-            const baseOrder =
-              typeof sp.getSectionOrder === 'function' ? sp.getSectionOrder('TOOL_PWSH') : undefined
-            const dispose = sp.section({
-              name: 'workspace-permission:policy',
-              order: typeof baseOrder === 'number' ? baseOrder + 5 : 1015,
-              text: PROMPT_HINT_TEXT,
-              interpolate: false,
-            })
-            return typeof dispose === 'function' ? dispose : () => {}
-          }, 'workspace-permission prompt section')
-        })
-      }
-
-      if (options.enableSkill) {
-        ctx.inject(['skills'], (cctx: ContextLike) => {
-          cctx.effect(() => {
-            const skills = cctx.get('skills') as SkillsServiceLike | undefined
-            if (!skills || typeof skills.register !== 'function') return () => {}
-            try {
-              const dispose = registerBundledSkills(skills)
-              return typeof dispose === 'function' ? dispose : () => {}
-            } catch (error) {
-              logger.warn(
-                `[workspace-permission] failed to register skill: ${error instanceof Error ? error.message : String(error)}`,
-              )
-              return () => {}
-            }
-          }, 'workspace-permission skill')
-        })
-      }
+      ctx.inject(['systemPrompt'], (cctx: ContextLike) => {
+        cctx.effect(() => {
+          const sp = cctx.get('systemPrompt') as SystemPromptServiceLike | undefined
+          if (!sp || typeof sp.section !== 'function') return () => {}
+          return registerPromptContexts(
+            sp,
+            {
+              store,
+              getWorkspaceRoot: session => grants.resolveWorkspaceRoot(session),
+              getPermissionFile: wsRoot => grants.permissionFileForRoot(wsRoot),
+            },
+            { staticSection: options.promptHint },
+          )
+        }, 'workspace-permission prompt and context')
+      })
     } catch (error) {
       logger.warn(
         `[workspace-permission] setup encountered an error: ${error instanceof Error ? error.message : String(error)}`,

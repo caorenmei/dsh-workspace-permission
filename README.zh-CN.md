@@ -134,8 +134,10 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 1. **`deny`（硬拒绝）**：通过 `ctx.tools.guard` 执行（同步、单调、只否不放），在每次 `allow`（包括其它插件批准、人工审批通过）之后都会检查，无法被短路绕过；本插件 `tools/pre-execute` 也做了二次兜底。命令在引号外按 `&&`、`||`、`;`、`|`、`&`、换行拆段后，**完整命令或任一子段命中 `deny` 即拒绝整条命令**（防止 `echo ok && rm -rf ...` 绕过）。`apply_patch` 任一涉及路径命中即拒绝整个 patch。带 `sandbox_permissions` 提权的 `deny` 命令同样被拒绝，不会弹审批。
 2. **`ask`（执行前询问）**：未命中 `deny` 时，命中 `ask` 规则会通过 `tools/pre-execute` 返回 `{ kind: 'ask' }`（先 `await next()` 并尊重后续插件如 Auto review 的拒绝结果）。`approval` 为 `ask` 时弹人工确认；为 `never` 时按 DSH 原生语义拒绝。
 3. **`allow`（子进程提权 + 提权自动批准兜底）**：优先级仍为 `deny` > `ask` > `allow`（两者任一命中就不会自动提权）：
-   - **主路径：子进程直接提权（`elevateAllowedCommands: true` 默认开启）**：命中 `allow`（与下方 `allowsEscalation` 相同口径：所有复合子段各自命中 `allow`、不含引号外 `>`/`<`/`2>&1` 重定向或后台 `&`、无 `` ` `` 或 `$(`、引号闭合）的前台 shell 命令，插件在每个 Agent 作用域包装 `bash`/`pwsh` 工具（不改工具 schema/输出格式），直接通过官方 `ctx.shell` 以 `{ ...standingPolicy, mode: allowTargetMode }`（默认 `'danger-full-access'`）启动子进程执行——只有目标模式比当前模式严格更宽时才提权，否则走原流程。这条路径不调用审批服务，因此在 `approval=ask` 和 `approval=never` 下都直接生效。
-   - **例外回退原工具流程的情况**：模型显式传了 `sandbox_permissions`、`run_in_background: true` 后台调用、远端执行主机（`exec.host` 非空）、执行器本身不施加沙箱、或 `allowTargetMode` 不比当前模式宽。显式传 `sandbox_permissions` 的前台调用会走下面的原有提权自动批准兜底（`approval=ask` 时写 DSH 审计日志；`never` 下按 DSH 规则拒绝）。自动提权的子进程按前台超时执行（超时由执行器 deadline 终止，不转后台 jobs）。
+   - **主路径：子进程提权 + 原生 job 生命周期（`elevateAllowedCommands: true` 默认开启）**：插件通过一个全局 `tools/execute` 环绕监听器统一拦截 `bash`/`pwsh`（不替换工具注册项，因此热重载时已存在的 Agent、新建 Agent、进行中的 step、preset 组合和宿主工具视图都天然生效，不会出现 `ToolStep` 不匹配）。命中 `allow`（与下方 `allowsEscalation` 相同口径：所有复合子段各自命中 `allow`、不含引号外 `>`/`<`/`2>&1` 重定向或后台 `&`、无 `` ` `` 或 `$(`、引号闭合）且目标模式比当前模式严格更宽时，前台子进程直接以 `allowTargetMode`（默认 `'danger-full-access'`）执行：
+     - `approval=ask`：直接调用本次调用的原生工具体（给它传 `sandbox_permissions: allowTargetMode`），其中触发的提权审批通过一次性授权被本插件 `approval/request` 自动批准（不弹窗，写 DSH 原生 `approval/asked`/`approval/decided` 审计日志）——因此 job 注册、超时转后台、`job_output` 增量输出、`job_kill`、取消与进程树清理全部保持 DSH 原生行为。
+     - `approval=never`（或路径 A 在 spawn 前被审批服务拒绝/不可用时）：不调用审批服务，直接以 `sandboxPolicy.mode = allowTargetMode` 调 `ctx.shell`，并通过 `ctx.jobs` 完整复刻原生前台 job 等待、超时转后台（返回原生 `promoted` 输出格式）、增量 ring 输出、`job_kill` 与取消收尾语义。
+   - **例外回退原工具流程的情况**：模型显式传了 `sandbox_permissions`、`run_in_background: true` 后台调用、远端执行主机（`exec.host` 非空）、执行器本身不施加沙箱、或 `allowTargetMode` 不比当前模式宽。显式传 `sandbox_permissions` 的前台调用会走下面的原有提权自动批准兜底（`approval=ask` 时写 DSH 审计日志；`never` 下按 DSH 规则拒绝）。安装/挂载失败和每个 Agent 最近一次提权/回退原因、错误详情可通过 `/workspace-permission`（或 `/workspace-permission status`）查看。
    - **兜底：提权自动批准（`approval=ask` 时）**：`tools/pre-execute` 在分发前缓存 `callId → 参数`；`approval/request`（`prepend` 注册，先于 UI 弹窗桥接器）仅在以下条件**全部满足**时返回 `'allowed-once'`：
    - 审批请求确实是沙箱提权（`reason` 以 `escalate sandbox to <mode>:` 或 `escalate sandbox to <mode> on ... in ...: ` 开头）；
    - `callId` 缓存命中且未过期（10 分钟 TTL，上限 2000 条），`toolName`、会话 ID 一致，且缓存的 `args.sandbox_permissions` **等于**本次提权目标模式；
@@ -169,6 +171,8 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
   - 不传路径：校验当前会话 `<workspace>/.dsh/permission.json`。
   - 路径参数：支持文件路径（带空格可用英文引号包裹）、工作区目录（自动检查其 `.dsh/permission.json`）或 `.dsh` 目录（自动检查其下 `permission.json`）。
   - 输出首行明确给出 `✅ 配置格式正确（0 个错误，N 个警告）` 或 `❌ 配置格式不正确（M 个错误，N 个警告）`；有错误时附最小合法示例 JSON。
+- `/workspace-permission edit [修改要求]`
+  不带参数时查看当前权限文件原文与用法；带自然语言修改要求时交给模型用文件工具编辑（写入仍弹用户确认，改后跑只读校验脚本确认格式）。
 - `/workspace-permission reload`
   立即重新读取磁盘文件（含按当前 Host `process.env` 重新展开 `${VAR}` 目录）并刷新所有目录授权与 ACL，然后输出最新状态摘要。
 
@@ -244,7 +248,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
     watchIntervalMs: 800        # 文件 stat 轮询间隔毫秒，范围 200–60000（默认 800）
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
     promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
-    enableSkill: true           # 是否注册两个内置辅助技能（默认 true）
+
     elevateAllowedCommands: true # 命中 allow 的前台命令子进程自动提权（默认 true）
     allowTargetMode: danger-full-access # allow 子进程提权到的沙箱模式（默认 danger-full-access，可选 workspace-write）
 ```
@@ -257,12 +261,9 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 
 ---
 
-## 内置轻量技能 `workspace-permission-edit` 与 `workspace-permission-tool-call`
+## 提示词快照（不注册任何技能）
 
-插件随包附带两个轻量技能（各一个 `SKILL.md`，无辅助脚本目录），在插件激活时通过 `ctx.skills.register` 注册为 DSH 运行时技能（**不会往你的工作区 `.dsh/skills` 里写任何文件**；停用插件即一起注销；行配置 `enableSkill: false` 可同时关闭两者）。
-
-- **`workspace-permission-edit`**（管创建/修改配置）：当你要求「给这个工作区配置 `.dsh/permission.json`」「加一条权限规则」时由模型按需加载。提醒模型只在用户要求时改 `<工作区根>/.dsh/permission.json`、写入必弹内置 `ask`（被拒绝绝不改用 shell 绕过）、先读后改/一次写对、格式与 `${VAR}` 规则速查，并在写后运行插件自带的只读校验脚本检查到退出码 `0`（规则约 1–2 秒热更新生效）。
-- **`workspace-permission-tool-call`**（管按 `allow` 调用命令）：当模型要调用被 `allow` 覆盖的 shell 命令时按需加载。正文极短，只给两条核心原则：先 `read` 权限文件看 `allow` 形式再写匹配的 `command`（区分精确/`:*` 通配、选对 `bash`/`pwsh` 工具）；保持 `command` 干净（换目录用 `workdir` 参数，不拼 `cd &&`、套壳或管道/`2>&1` 等包装）——命中 `allow` 后子进程会直接提权运行，无需手动加提权参数。具体匹配与推断交给模型自己完成。
+插件不再内置或注册任何技能。插件通过 `systemPrompt.section` 注入固定的列表格式与匹配说明（`promptHint: false` 可关闭），并通过 `systemPrompt.context` 按当前工作区生效规则注入 `<dsh-workspace-permission-command-list>` 的 Markdown 完整快照（`## allow`、`## ask`、`## deny` 三节，条目为 `- tool | mode: command`），DSH 自动去重并在变化/压缩后追加最新完整快照。命令匹配保持简单字符串匹配，支持 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳剥壳匹配。
 2. **多插件监听顺序**：本插件以 `{ prepend: true }` 注册 `approval/request` 监听器以在 UI 弹窗前自动批准命中 `allow` 的提权。若其它第三方插件也用 `prepend` 抢占并直接返回结果而不调用 `next()`，先后注册顺序可能影响谁先生效。
 3. **远端执行主机（remote exec host）**：当会话选择了非本地执行主机时，跳过本机 NTFS ACL 与本地目录写授权（远端沙箱策略本身也会剥离 `additionalWritableRoots`）；`allow`/`deny`/`ask` 命令与路径规则仍在 Host 侧执行。
 4. **路径匹配是词法匹配**：文件 `allow`/`deny`/`ask` 路径基于参数路径解析（不解析目标文件的符号链接，因为新文件可能尚未创建）。符号链接绕过风险与常规权限规则一致，请避免用宽泛通配保护高价值目录。
