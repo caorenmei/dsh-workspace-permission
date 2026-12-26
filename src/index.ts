@@ -11,7 +11,7 @@ import {
 } from './elevate.js'
 import { PolicyController } from './policy.js'
 import { PermissionStore } from './store.js'
-import { registerPromptContexts } from './prompt.js'
+import { registerPermissionPrompt } from './prompt.js'
 import {
   asSandboxPolicyService,
   asToolsService,
@@ -25,7 +25,6 @@ import {
   type SessionLike,
   type SystemPromptServiceLike,
   type ToolExecutionLike,
-  type WorkingDirectoryServiceLike,
 } from './types.js'
 
 export const name = 'workspace-permission'
@@ -44,13 +43,13 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
   })
   const aclManager = new AclGrantManager({ logger })
 
-  const getWdService = (_session?: SessionLike): WorkingDirectoryServiceLike | undefined => {
-    const value = ctx.get('workingDirectory') as WorkingDirectoryServiceLike | undefined
-    return value && typeof value.get === 'function' ? value : undefined
+  const getWorkingDirectoryService = (): WorkingDirectoryExecLike | undefined => {
+    const wd = ctx.get('workingDirectory') as WorkingDirectoryExecLike | undefined
+    return wd && typeof wd.get === 'function' ? wd : undefined
   }
   const getSandboxPolicy = () => asSandboxPolicyService(ctx.get('sandboxPolicy'))
-  const getApproval = (): ApprovalServiceLike | undefined => {
-    const value = ctx.get('approval') as ApprovalServiceLike | undefined
+  const getApproval = (): (ApprovalServiceLike & ApprovalExecServiceLike) | undefined => {
+    const value = ctx.get('approval') as ApprovalExecServiceLike | undefined
     return value && typeof value === 'object' ? value : undefined
   }
 
@@ -60,7 +59,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
     store,
     aclManager,
     sandboxPolicy: getSandboxPolicy(),
-    getWorkingDirectory: session => getWdService(session),
+    getWorkingDirectory: () => getWorkingDirectoryService(),
   })
 
   const policy = new PolicyController({
@@ -81,17 +80,9 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
       const j = ctx.get('jobs') as JobsRegistryLike | undefined
       return j && typeof j.start === 'function' ? j : undefined
     },
-    getApproval: () => {
-      const ap = getApproval()
-      return ap as ApprovalExecServiceLike | undefined
-    },
+    getApproval: getApproval,
     getSandboxPolicy: getSandboxPolicy,
-    getWorkingDirectory: () => {
-      const wd = ctx.get('workingDirectory') as { get?: unknown; ensure?: unknown } | undefined
-      return wd && typeof wd.get === 'function'
-        ? (wd as unknown as WorkingDirectoryExecLike)
-        : undefined
-    },
+    getWorkingDirectory: getWorkingDirectoryService,
     getShellEnv: () => {
       const se = ctx.get('shellEnv') as { collect?: unknown } | undefined
       return se && typeof se.collect === 'function'
@@ -230,7 +221,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
               grants,
               getSandboxPolicy,
               getApproval,
-              getWorkingDirectory: session => getWdService(session),
+              getWorkingDirectory: () => getWorkingDirectoryService(),
               getAclDiagnostics: () => aclManager.getDiagnostics(),
               getElevationDiagnostics: () => {
                 let liveAgents: AgentLike[] | undefined
@@ -254,7 +245,7 @@ export function apply(rawCtx: ContextLike, rawConfig?: unknown): void {
         cctx.effect(() => {
           const sp = cctx.get('systemPrompt') as SystemPromptServiceLike | undefined
           if (!sp || typeof sp.section !== 'function') return () => {}
-          return registerPromptContexts(
+          return registerPermissionPrompt(
             sp,
             {
               store,

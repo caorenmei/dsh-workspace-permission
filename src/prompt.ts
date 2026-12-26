@@ -2,8 +2,8 @@ import { parseRuleString, type CompiledRule, type CompiledRuleSet } from './rule
 import type { PermissionStore } from './store.js'
 import type { SessionLike, SystemPromptServiceLike } from './types.js'
 
-/** Static systemPrompt.section text (fixed constant per lifetime). */
-export const POLICY_SECTION_TEXT = [
+/** Fixed system prompt guide for <dsh-workspace-permission-command-list>. */
+export const PERMISSION_SECTION_TEXT = [
   '# 工作区命令权限',
   '',
   '运行时上下文中的 `<dsh-workspace-permission-command-list>` 是工作区**命令权限规则的完整快照**，新列表完整取代旧列表（含摘要中的旧列表）。',
@@ -51,61 +51,68 @@ export const POLICY_SECTION_TEXT = [
   '- 均未命中：使用内置规则。',
 ].join('\n')
 
-const LIST_OPEN_TAG = '<dsh-workspace-permission-command-list>'
-const LIST_CLOSE_TAG = '</dsh-workspace-permission-command-list>'
+const OPEN_TAG = '<dsh-workspace-permission-command-list>'
+const CLOSE_TAG = '</dsh-workspace-permission-command-list>'
 
-function shellEntryLines(rules: readonly CompiledRule[]): string[] {
-  const shellRules = rules.filter(r => r.family === 'Bash' || r.family === 'Pwsh')
-  shellRules.sort((a, b) => (a.family !== b.family ? (a.family < b.family ? -1 : 1) : a.raw < b.raw ? -1 : a.raw > b.raw ? 1 : 0))
-  const lines: string[] = []
-  for (const r of shellRules) {
-    const parsed = parseRuleString(r.raw)
-    if (!parsed.ok) continue
-    const p = parsed.pattern
-    const tool = r.matchesBash && r.matchesPwsh ? 'bash|pwsh' : r.matchesBash ? 'bash' : 'pwsh'
-    let mode: 'prefix' | 'exact' | 'pattern'
-    let text: string
-    if (p.endsWith(':*')) {
-      mode = 'prefix'
-      text = p.slice(0, -2).trimEnd()
-    } else if (!p.includes('*') && !p.includes('?')) {
-      mode = 'exact'
-      text = p
-    } else {
-      mode = 'pattern'
-      text = p
-    }
-    if (text === '') continue
-    lines.push(`- ${tool} | ${mode}: ${text}`)
-  }
-  return lines
+interface SectionLineItem {
+  family: string
+  pattern: string
+  line: string
 }
 
-/** Complete snapshot body for systemPrompt.context, matching POLICY_SECTION_TEXT format. */
-export function buildPermissionListContextText(set: CompiledRuleSet): string {
-  return [
-    LIST_OPEN_TAG,
+function formatSectionLines(rules: readonly CompiledRule[]): string[] {
+  const shellRules = rules
+    .filter(r => r.family === 'Bash' || r.family === 'Pwsh')
+    .map((r): SectionLineItem | null => {
+      const parsed = parseRuleString(r.raw)
+      if (!parsed.ok) return null
+      const p = parsed.pattern
+      const tool = r.matchesBash && r.matchesPwsh ? 'bash|pwsh' : r.matchesBash ? 'bash' : 'pwsh'
+      const mode = p.endsWith(':*') ? 'prefix' : p.includes('*') || p.includes('?') ? 'pattern' : 'exact'
+      const commandText = mode === 'prefix' ? p.slice(0, -2).trimEnd() : p
+      if (!commandText) return null
+      return { family: r.family, pattern: p, line: `- ${tool} | ${mode}: ${commandText}` }
+    })
+    .filter((item): item is SectionLineItem => item !== null)
+  shellRules.sort((a, b) =>
+    a.family !== b.family
+      ? a.family < b.family ? -1 : 1
+      : a.pattern < b.pattern ? -1 : a.pattern > b.pattern ? 1 : 0,
+  )
+  return shellRules.map(item => item.line)
+}
+
+const contextTextCache = new WeakMap<CompiledRuleSet, string>()
+
+/** Complete Markdown snapshot for systemPrompt.context; memoized per CompiledRuleSet instance. */
+export function buildCommandListContextText(set: CompiledRuleSet): string {
+  const cached = contextTextCache.get(set)
+  if (cached !== undefined) return cached
+  const text = [
+    OPEN_TAG,
     '## allow',
-    ...shellEntryLines(set.allowRules),
+    ...formatSectionLines(set.allowRules),
     '',
     '## ask',
-    ...shellEntryLines(set.askRules),
+    ...formatSectionLines(set.askRules),
     '',
     '## deny',
-    ...shellEntryLines(set.denyRules),
-    LIST_CLOSE_TAG,
+    ...formatSectionLines(set.denyRules),
+    CLOSE_TAG,
   ].join('\n')
+  contextTextCache.set(set, text)
+  return text
 }
 
-export interface PromptContextDeps {
+export interface PermissionPromptDeps {
   store: PermissionStore
   getWorkspaceRoot: (session: SessionLike) => string
   getPermissionFile: (workspaceRoot: string) => string
 }
 
-export function registerPromptContexts(
+export function registerPermissionPrompt(
   sp: SystemPromptServiceLike,
-  deps: PromptContextDeps,
+  deps: PermissionPromptDeps,
   options: { staticSection: boolean },
 ): () => void {
   const disposers: Array<() => void> = []
@@ -113,7 +120,7 @@ export function registerPromptContexts(
     const d = sp.section({
       name: 'workspace-permission:policy',
       order: 1015,
-      text: POLICY_SECTION_TEXT,
+      text: PERMISSION_SECTION_TEXT,
       interpolate: false,
     })
     if (typeof d === 'function') disposers.push(d)
@@ -129,15 +136,14 @@ export function registerPromptContexts(
         if (!session) return ''
         const wsRoot = deps.getWorkspaceRoot(session)
         const file = deps.getPermissionFile(wsRoot)
-        const snap = deps.store.getSnapshotSync(file, wsRoot)
-        return buildPermissionListContextText(snap.set)
+        return buildCommandListContextText(deps.store.getSnapshotSync(file, wsRoot).set)
       },
     })
     if (typeof d === 'function') disposers.push(d)
   }
   return () => {
     for (let i = disposers.length - 1; i >= 0; i--) {
-      try { disposers[i]!() } catch { /* ignore */ }
+      try { disposers[i]!() } catch { /* ignore disposer failures */ }
     }
   }
 }

@@ -18,15 +18,8 @@ export interface SessionLike {
 export interface AgentLike {
   readonly id?: string
   readonly session: SessionLike
-  readonly ctx?: ContextLike | undefined
   followup?(input: unknown): void
   send?(input: unknown, target: string, wakeup: boolean): void
-}
-
-export interface ToolDefinitionLike {
-  readonly name: string
-  execute?: (args: Record<string, unknown>, exec: ToolExecutionLike) => unknown | Promise<unknown>
-  readonly [key: string]: unknown
 }
 
 export interface ToolExecutionLike {
@@ -101,8 +94,7 @@ export interface ToolsServiceLike {
   guard(
     guard: (exec: ToolExecutionLike) => string | ToolGuardDenialLike | undefined,
   ): () => void
-  get?(name: string, scope?: unknown): ToolDefinitionLike | undefined
-  register?(tool: ToolDefinitionLike): () => void
+  get?(name: string, scope?: unknown): { readonly name: string } | undefined
 }
 
 export interface SandboxPolicyServiceLike {
@@ -126,20 +118,6 @@ export interface CommandsServiceLike {
   register(definition: CommandDefinitionLike): () => void
 }
 
-export interface SkillRegistrationLike {
-  readonly name: string
-  readonly description: string
-  readonly source: string
-  readonly provider?: string
-  readonly path?: string
-  readonly resourceBase?: { kind: 'directory'; path: string }
-  readonly content: string
-}
-
-export interface SkillsServiceLike {
-  register(skill: SkillRegistrationLike): () => void
-}
-
 export interface SystemPromptServiceLike {
   section(section: PromptSectionLike): () => void
   context?(context: {
@@ -151,7 +129,6 @@ export interface SystemPromptServiceLike {
       | string
       | ((context: { readonly session?: SessionLike | undefined; readonly agent?: AgentLike | undefined }) => string)
   }): () => void
-  getSectionOrder?(name: string): number
 }
 
 export interface ContextLike {

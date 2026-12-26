@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
-  POLICY_SECTION_TEXT,
-  buildPermissionListContextText,
-  registerPromptContexts,
+  PERMISSION_SECTION_TEXT,
+  buildCommandListContextText,
+  registerPermissionPrompt,
 } from '../lib/prompt.js'
 import { compileRuleSet } from '../lib/rules.js'
 import { PermissionStore } from '../lib/store.js'
@@ -72,12 +72,12 @@ function makeSet(partial = {}, opts = {}) {
   )
 }
 
-test('POLICY_SECTION_TEXT matches the specified prompt verbatim and contains no unrelated topics', () => {
-  assert.equal(POLICY_SECTION_TEXT, EXPECTED_SECTION)
-  assert.ok(!POLICY_SECTION_TEXT.includes('additionalDirectories'))
-  assert.ok(!POLICY_SECTION_TEXT.includes('permission.json'))
-  assert.ok(!POLICY_SECTION_TEXT.includes('/workspace-permission '))
-  assert.ok(!POLICY_SECTION_TEXT.includes('powershell'))
+test('PERMISSION_SECTION_TEXT matches the specified prompt verbatim and contains no unrelated topics', () => {
+  assert.equal(PERMISSION_SECTION_TEXT, EXPECTED_SECTION)
+  assert.ok(!PERMISSION_SECTION_TEXT.includes('additionalDirectories'))
+  assert.ok(!PERMISSION_SECTION_TEXT.includes('permission.json'))
+  assert.ok(!PERMISSION_SECTION_TEXT.includes('/workspace-permission '))
+  assert.ok(!PERMISSION_SECTION_TEXT.includes('powershell'))
 })
 
 test('context body maps prefix/exact/pattern and tool, excludes file rules, empty groups emit no item lines', () => {
@@ -100,9 +100,9 @@ test('context body maps prefix/exact/pattern and tool, excludes file rules, empt
     '- bash|pwsh | prefix: rm -rf',
     '</dsh-workspace-permission-command-list>',
   ].join('\n')
-  assert.equal(buildPermissionListContextText(set), expected)
+  assert.equal(buildCommandListContextText(set), expected)
 
-  const empty = buildPermissionListContextText(makeSet())
+  const empty = buildCommandListContextText(makeSet())
   assert.equal(
     empty,
     [
@@ -119,7 +119,7 @@ test('context body maps prefix/exact/pattern and tool, excludes file rules, empt
 
   // Exact example equality when rules map to the exact example lines (using Bash rules with bashMatchesPwsh true,
   // plus one Pwsh rule where needed — construct rules matching each exact example line's tool field).
-  const exampleLike = buildPermissionListContextText(
+  const exampleLike = buildCommandListContextText(
     makeSet({
       allow: ['Bash(ls -l:*)'],
       ask: ['Bash(git push:*)'],
@@ -129,7 +129,7 @@ test('context body maps prefix/exact/pattern and tool, excludes file rules, empt
   assert.ok(exampleLike.includes('\n\n## ask\n- bash|pwsh | prefix: git push\n\n## deny\n'))
 
   // bashMatchesPwsh=false distinguishes tool field.
-  const bashOnly = buildPermissionListContextText(
+  const bashOnly = buildCommandListContextText(
     makeSet({ allow: ['Bash(pwd)'] }, { bashMatchesPwsh: false }),
   )
   assert.ok(bashOnly.includes('- bash | exact: pwd'))
@@ -138,10 +138,10 @@ test('context body maps prefix/exact/pattern and tool, excludes file rules, empt
 test('context output is deterministic under rule ordering and sorted within sections', () => {
   const a = makeSet({ allow: ['Bash(bbb:*)', 'Bash(aaa:*)', 'Bash(ccc:*)'] })
   const b = makeSet({ allow: ['Bash(ccc:*)', 'Bash(bbb:*)', 'Bash(aaa:*)'] })
-  assert.equal(buildPermissionListContextText(a), buildPermissionListContextText(b))
+  assert.equal(buildCommandListContextText(a), buildCommandListContextText(b))
 })
 
-test('registerPromptContexts registers section+context, returns empty without session, refreshes after store reload and disposes', async () => {
+test('registerPermissionPrompt registers section+context, returns empty without session, refreshes after store reload and disposes', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-wp-prompt-'))
   const ws = path.join(tmp, 'ws')
   fs.mkdirSync(path.join(ws, '.dsh'), { recursive: true })
@@ -156,7 +156,7 @@ test('registerPromptContexts registers section+context, returns empty without se
     section(s) { sections.push(s); return () => { disposed.push('s') } },
     context(c) { contexts.push(c); return () => { disposed.push('c') } },
   }
-  const disposeAll = registerPromptContexts(
+  const disposeAll = registerPermissionPrompt(
     sp,
     {
       store,
@@ -220,7 +220,7 @@ test('apply registers prompt contexts and guard, never touches skills service, a
     inject(_names, cb) { return cb(ctx) },
   }
   try {
-    apply(ctx, { windowsAclGrants: false, enableSkill: true })
+    apply(ctx, { windowsAclGrants: false })
     assert.equal(skillsTouched, 0, 'skills service never accessed')
     assert.equal(guardCalls, 1, 'deny guard restored')
     assert.equal(sections.length, 1)

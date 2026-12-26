@@ -298,7 +298,7 @@ async function createRealHost(t, opts = {}) {
   const mountedFibers = []
 
   async function mountPlugin(extraConfig = {}) {
-    const fiber = root.plugin(wpPlugin, { windowsAclGrants: false, enableSkill: false, promptHint: true, ...extraConfig })
+    const fiber = root.plugin(wpPlugin, { windowsAclGrants: false, promptHint: true, ...extraConfig })
     await fiber.await()
     mountedFibers.push(fiber)
     return fiber

@@ -100,9 +100,7 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
   lines.push(`工作区根目录：${wsRoot}`)
   lines.push(`加载状态：${sourceLabel(snapshot.source)}`)
   lines.push(`当前沙箱模式：${mode}（additionalDirectories 仅在 workspace-write 下授予写权限）`)
-  lines.push(
-    `生效审批策略：${approvalPolicy}（never 下模型显式 sandbox_permissions 提权审批兜底被拒绝；命中 allow 的前台命令子进程自动提权在 ask/never 下均生效）`,
-  )
+  lines.push(`生效审批策略：${approvalPolicy}`)
   if (platform === 'win32' && deps.getAclDiagnostics) {
     const diag = deps.getAclDiagnostics()
     if (!deps.options.windowsAclGrants) {
@@ -141,7 +139,7 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
 
   lines.push(
     '',
-    formatList('allow（命中时自动批准提权申请并直接提权子进程）', snapshot.set.rawValid.allow),
+    formatList('allow（命中提权自动批准）', snapshot.set.rawValid.allow),
     '',
     formatList('deny（硬拒绝，优先级最高）', snapshot.set.rawValid.deny),
     '',
@@ -198,10 +196,10 @@ function buildStatusText(session: SessionLike, deps: CommandDeps, headerNote?: s
   }
 
   lines.push('', '常用子命令：')
-  lines.push('  /workspace-permission status           — 查看当前规则、目录授权与 allow 子进程提权覆盖诊断')
-  lines.push('  /workspace-permission validate [路径]  — 直接读取磁盘文件做完整格式校验（只读，不影响生效规则）')
-  lines.push('  /workspace-permission edit [修改要求]  — 查看当前配置用法或交给模型编辑（写入仍弹用户确认）')
-  lines.push('  /workspace-permission reload           — 立即重读文件并刷新目录授权与 ACL')
+  lines.push('  /workspace-permission validate [路径]  — 只读验证磁盘上的权限文件格式')
+  lines.push('  /workspace-permission edit [修改要求]  — 查看配置与用法，或交给模型编辑（写入仍弹确认）')
+  lines.push('  /workspace-permission reload           — 立即重读磁盘文件并刷新授权')
+  lines.push('  /workspace-permission status           — 查看当前权限与提权状态')
 
   return lines.join('\n')
 }
@@ -369,7 +367,7 @@ export function createPermissionCommand(deps: CommandDeps): CommandDefinitionLik
         await deps.grants.syncForAgent(invocation.agent, { forceReload: false })
         const note =
           sub !== '' && sub !== 'status'
-            ? `未识别的子命令 "${sub}"，已显示当前状态。可用子命令：status、validate [路径]、reload。`
+            ? `未识别的子命令 "${sub}"，已显示当前状态。可用子命令：validate [路径]、edit [修改要求]、reload、status。`
             : undefined
         return {
           kind: 'success',

@@ -132,7 +132,7 @@ test('formatValidationReport readError omits example JSON; reload header reports
   assert.match(reloadRes.text, /已执行立即重载（reload），但发现 1 个配置错误/)
   assert.match(reloadRes.text, /生效审批策略：ask（服务默认配置）/)
   const diagIdx = reloadRes.text.indexOf('当前配置校验诊断')
-  const allowIdx = reloadRes.text.indexOf('allow（命中时自动批准')
+  const allowIdx = reloadRes.text.indexOf('allow（命中提权自动批准')
   assert.ok(diagIdx > 0 && allowIdx > diagIdx, 'diagnostics should appear before allow list')
 
   // Non-ENOENT read error path formatting (directory passed where file expected -> EISDIR or read failure).

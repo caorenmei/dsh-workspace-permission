@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "工作区权限",
-    "description": "读取工作区 .dsh/permission.json（Claude Code 风格 allow/deny/ask/additionalDirectories）。不自动创建 permission.json；文件工具新建或修改它会弹人工确认（allow 不豁免，never 下拒绝）。命中 allow 的前台命令子进程自动提权运行（支持 cmd /c、bash -c、sh -c、pwsh -Command 四种外壳剥壳匹配），规则以提示词快照注入并在重读/压缩后自动更新，不注册任何技能；additionalDirectories 在 workspace-write 下授予额外目录写权限（Windows 默认含子进程 ACL，支持 ${VAR} 环境变量如 ${SCCACHE_CACHE_DIR} 和 ${USERPROFILE}，未设置变量跳过并告警）。用 /workspace-permission validate 验证、edit 交给模型编辑、reload 重载、默认无参查状态。read-only 不授目录写权限；Windows ACL 含 Low 标签且撤销不完全还原原 DACL。停用会撤销本插件授权。"
+    "description": "读取工作区 .dsh/permission.json（allow/deny/ask/additionalDirectories）。规则与调用说明以提示词快照注入并按变更与压缩自动维护；allow 前台命令子进程提权运行（支持 cmd /c、bash -c、sh -c、pwsh -Command 剥壳匹配），deny/ask 按优先级拦截与确认。additionalDirectories 在 workspace-write 下授予额外目录写权限（含 Windows ACL 与 ${VAR} 环境变量展开）。权限文件修改弹用户确认，不自动创建；提供 /workspace-permission validate、edit、reload 与状态查看。"
   }
 }

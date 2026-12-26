@@ -411,22 +411,6 @@ function shellRuleApplies(rule: CompiledRule, toolName: 'bash' | 'pwsh'): boolea
   return toolName === 'bash' ? rule.matchesBash : rule.matchesPwsh
 }
 
-function commandRuleHits(rule: CompiledRule, command: string, segments: readonly string[]): boolean {
-  if (!rule.testCommand) return false
-  if (rule.testCommand(command)) return true
-  for (const seg of segments) {
-    if (seg !== '' && rule.testCommand(seg)) return true
-  }
-  const unwrapped = unwrapShellCommand(command)
-  if (unwrapped !== command.trim()) {
-    if (rule.testCommand(unwrapped)) return true
-    for (const seg of splitCommand(unwrapped).segments) {
-      if (seg !== '' && rule.testCommand(seg)) return true
-    }
-  }
-  return false
-}
-
 const SHELL_WRAPPER_RES: RegExp[] = [
   /^cmd\s+\/c\s+([\s\S]+)$/i,
   /^bash\s+-c\s+([\s\S]+)$/i,
@@ -447,20 +431,17 @@ export function unwrapShellCommand(command: string): string {
       const m = re.exec(current)
       if (!m) continue
       const rest = (m[1] ?? '').trim()
-      if (rest === '') continue
+      if (!rest) continue
+      let innerCandidate: string | null = null
       const first = rest[0]
       const last = rest[rest.length - 1]
       if ((first === '"' || first === "'") && last === first && rest.length >= 2) {
         const inner = rest.slice(1, -1).trim()
-        if (inner !== '' && !splitCommand(inner).unbalancedQuotes) {
-          next = inner
-          break
-        }
+        if (inner && !splitCommand(inner).unbalancedQuotes) innerCandidate = inner
       }
-      if (!splitCommand(rest).unbalancedQuotes) {
-        next = rest
-        break
-      }
+      if (innerCandidate !== null) next = innerCandidate
+      else if (!splitCommand(rest).unbalancedQuotes) next = rest
+      if (next !== null) break
     }
     if (next === null || next === current) break
     current = next
@@ -468,26 +449,84 @@ export function unwrapShellCommand(command: string): string {
   return current
 }
 
+interface ShellMatchContext {
+  segments: readonly string[]
+  clean: boolean
+  candidates: readonly string[]
+}
+
+function buildShellMatchContext(command: string): ShellMatchContext {
+  const rawSplit = splitCommand(command)
+  const unwrapped = unwrapShellCommand(command)
+  const unwrappedSplit = unwrapped !== command.trim() ? splitCommand(unwrapped) : rawSplit
+
+  // Candidate strings for whole-command deny/ask matching (order-insensitive pure OR).
+  const seen = new Set<string>()
+  const candidates: string[] = []
+  const add = (s: string) => {
+    if (!seen.has(s)) {
+      seen.add(s)
+      candidates.push(s)
+    }
+  }
+  add(command)
+  for (const seg of rawSplit.segments) if (seg !== '') add(seg)
+  if (unwrapped !== command.trim()) {
+    add(unwrapped)
+    for (const seg of unwrappedSplit.segments) if (seg !== '') add(seg)
+  }
+
+  const clean =
+    !unwrappedSplit.hasSubstitution &&
+    !unwrappedSplit.unbalancedQuotes &&
+    !unwrappedSplit.hasEmptySegment &&
+    !unwrappedSplit.hasBackgroundOrRedirect &&
+    unwrappedSplit.segments.length > 0
+
+  return { segments: unwrappedSplit.segments, clean, candidates }
+}
+
+function hitsAnyRule(
+  rules: readonly CompiledRule[],
+  toolName: 'bash' | 'pwsh',
+  values: readonly string[],
+): CompiledRule | null {
+  for (const rule of rules) {
+    if (!shellRuleApplies(rule, toolName) || !rule.testCommand) continue
+    for (const value of values) {
+      if (rule.testCommand(value)) return rule
+    }
+  }
+  return null
+}
+
+function segmentHitsRules(
+  rules: readonly CompiledRule[],
+  toolName: 'bash' | 'pwsh',
+  seg: string,
+): boolean {
+  for (const rule of rules) {
+    if (shellRuleApplies(rule, toolName) && rule.testCommand && rule.testCommand(seg)) return true
+  }
+  return false
+}
+
 export interface RuleHit {
   kind: RuleKind
   rule: string
 }
 
-export function findDenyOrAsk(
+function findRuleHit(
   set: CompiledRuleSet,
   targets: ToolTargets,
+  shellContext?: ShellMatchContext,
 ): RuleHit | null {
   if (targets.type === 'shell') {
-    const split = splitCommand(targets.command)
-    for (const kind of ['deny', 'ask'] as const) {
-      const list = kind === 'deny' ? set.denyRules : set.askRules
-      for (const rule of list) {
-        if (shellRuleApplies(rule, targets.toolName) && commandRuleHits(rule, targets.command, split.segments)) {
-          return { kind, rule: rule.raw }
-        }
-      }
-    }
-    return null
+    const ctx = shellContext ?? buildShellMatchContext(targets.command)
+    const deny = hitsAnyRule(set.denyRules, targets.toolName, ctx.candidates)
+    if (deny) return { kind: 'deny', rule: deny.raw }
+    const ask = hitsAnyRule(set.askRules, targets.toolName, ctx.candidates)
+    return ask ? { kind: 'ask', rule: ask.raw } : null
   }
   const normalizedPaths = targets.entries.map(entry =>
     normalizeTargetPathForMatch(entry.path, set.workspaceRoot, set.platform),
@@ -507,6 +546,13 @@ export function findDenyOrAsk(
   return null
 }
 
+export function findDenyOrAsk(
+  set: CompiledRuleSet,
+  targets: ToolTargets,
+): RuleHit | null {
+  return findRuleHit(set, targets)
+}
+
 /**
  * True iff this tool call modifies (creates/edits/deletes) the session's
  * `<workspace>/.dsh/permission.json` via a file-mutation tool. Read-only calls
@@ -519,7 +565,20 @@ export function targetsPermissionFile(
   permissionFile: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const targets = extractToolTargets(toolName, args)
+  return targetsMatchPermissionFile(
+    extractToolTargets(toolName, args),
+    workspaceRoot,
+    permissionFile,
+    platform,
+  )
+}
+
+export function targetsMatchPermissionFile(
+  targets: ToolTargets | null,
+  workspaceRoot: string,
+  permissionFile: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (!targets || targets.type !== 'paths') return false
   const pathApi = pathModule(platform)
   const norm = (p: string): string => {
@@ -538,33 +597,22 @@ export function targetsPermissionFile(
  * True iff this tool call's escalation is explicitly and safely covered by `allow`.
  */
 export function allowsEscalation(set: CompiledRuleSet, targets: ToolTargets): boolean {
-  // Any matching deny or ask vetoes allow-based escalation auto-approval.
-  if (findDenyOrAsk(set, targets) !== null) return false
-
   if (targets.type === 'shell') {
-    const split = splitCommand(unwrapShellCommand(targets.command))
-    if (
-      split.hasSubstitution ||
-      split.unbalancedQuotes ||
-      split.hasEmptySegment ||
-      split.hasBackgroundOrRedirect ||
-      split.segments.length === 0
-    ) {
-      return false
-    }
-    for (const seg of split.segments) {
-      const applicableAllow = set.allowRules.filter(
-        rule => shellRuleApplies(rule, targets.toolName) && rule.testCommand?.(seg),
-      )
-      if (applicableAllow.length === 0) return false
-      const blocked = [...set.denyRules, ...set.askRules].some(
-        rule => shellRuleApplies(rule, targets.toolName) && rule.testCommand?.(seg),
-      )
-      if (blocked) return false
+    const ctx = buildShellMatchContext(targets.command)
+    if (findRuleHit(set, targets, ctx) !== null || !ctx.clean) return false
+    for (const seg of ctx.segments) {
+      if (!segmentHitsRules(set.allowRules, targets.toolName, seg)) return false
+      if (
+        segmentHitsRules(set.denyRules, targets.toolName, seg) ||
+        segmentHitsRules(set.askRules, targets.toolName, seg)
+      ) {
+        return false
+      }
     }
     return true
   }
 
+  if (findRuleHit(set, targets) !== null) return false
   if (targets.entries.length === 0) return false
   for (const entry of targets.entries) {
     const norm = normalizeTargetPathForMatch(entry.path, set.workspaceRoot, set.platform)

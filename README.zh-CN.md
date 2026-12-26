@@ -125,6 +125,12 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 - 支持 `**`（跨任意层目录，含 0 层）、`*`（单个路径段内，不含 `/`）、`?`（单个非 `/` 字符）。
 - 相对路径相对会话 `<workspace>` 解析；支持 `~`；Windows 下忽略大小写、自动统一 `\` 和 `/`；路径规则内**不**展开 `${VAR}` 环境变量（如需用户目录请用 `~` 或完整绝对路径）。
 - 例子：`Write(../dist/**)` 匹配工作区同级 `dist` 目录下所有文件。
+
+### 命令规则的提示词快照与外壳匹配
+
+- 命令权限以完整快照 `<dsh-workspace-permission-command-list>` 注入对话上下文（Markdown 三节 `## allow`、`## ask`、`## deny`，条目为 `- tool | mode: command`）：由 `systemPrompt.context` 在每次模型请求前读取当前生效规则集生成，DSH 自动去重（规则不变不追加新消息，变化时只在对话尾部追加新快照，压缩折叠旧快照后自动补发最新列表）。
+- 系统提示词 `systemPrompt.section` 同步提供该快照的格式与匹配规则说明（行配置 `promptHint: false` 可关闭这段静态说明）。
+- 命令匹配为简单字符串匹配；对 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳前缀会先剥壳（最多两层）再按内层命令参与匹配。
 - **分组严格不互通**：`Write(...)` 只管写入/新建（`write` 工具、`str_replace_editor create`、patch 的 `Add File`），`Edit(...)` 只管修改/删除/移动（`edit` 工具、`str_replace_editor str_replace/insert`、patch 的 `Update/Delete/Move to`），`Read(...)` 只管读取（`read` 工具、`str_replace_editor view`）。一个同时含新增与修改文件的 `apply_patch` 若要 `allow` 自动批准提权，需要 `Write` 和 `Edit` 规则分别覆盖各自路径。
 
 ### 优先级与复合命令安全护栏
@@ -160,7 +166,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 
 ---
 
-## 4. 命令：格式校验、状态查看与重载
+## 4. 命令：验证、编辑、重载与状态查看
 
 ### 4.1 斜杠命令 `/workspace-permission`（会话聊天框内运行）
 
@@ -247,8 +253,7 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
     bashMatchesPwsh: true       # Bash(...) 规则同时匹配 pwsh（默认 true）
     watchIntervalMs: 800        # 文件 stat 轮询间隔毫秒，范围 200–60000（默认 800）
     fileMaxBytes: 262144        # 权限文件最大字节数（默认 262144 = 256 KiB）
-    promptHint: true            # 是否向系统提示词注入简短静态使用说明（默认 true）
-
+    promptHint: true            # 是否注入权限列表格式与匹配规则的静态说明（默认 true）
     elevateAllowedCommands: true # 命中 allow 的前台命令子进程自动提权（默认 true）
     allowTargetMode: danger-full-access # allow 子进程提权到的沙箱模式（默认 danger-full-access，可选 workspace-write）
 ```
@@ -258,12 +263,6 @@ Windows 官方进程沙箱默认**忽略** `additionalWritableRoots`。为了让
 ## 7. 安全须知与已知限制
 
 1. **信任工作区**：`.dsh/permission.json` 是工作区内文件。若仓库作者放入宽松的 `allow` 或 `additionalDirectories`，在你信任该工作区并运行插件时会被自动采用。请像对待 Claude Code 的 `.claude/settings.json` 一样，只在可信仓库中放置宽松规则。内置护栏：复合命令逐段校验、禁止命令替换/重定向/后台符自动批准、`deny` 永不可被覆盖、`approval: never` 不可被覆盖、未设置或为空的环境变量拒绝展开成空路径。修改 `permission.json` 本身会弹内置 `ask` 确认。
-
----
-
-## 提示词快照（不注册任何技能）
-
-插件不再内置或注册任何技能。插件通过 `systemPrompt.section` 注入固定的列表格式与匹配说明（`promptHint: false` 可关闭），并通过 `systemPrompt.context` 按当前工作区生效规则注入 `<dsh-workspace-permission-command-list>` 的 Markdown 完整快照（`## allow`、`## ask`、`## deny` 三节，条目为 `- tool | mode: command`），DSH 自动去重并在变化/压缩后追加最新完整快照。命令匹配保持简单字符串匹配，支持 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳剥壳匹配。
 2. **多插件监听顺序**：本插件以 `{ prepend: true }` 注册 `approval/request` 监听器以在 UI 弹窗前自动批准命中 `allow` 的提权。若其它第三方插件也用 `prepend` 抢占并直接返回结果而不调用 `next()`，先后注册顺序可能影响谁先生效。
 3. **远端执行主机（remote exec host）**：当会话选择了非本地执行主机时，跳过本机 NTFS ACL 与本地目录写授权（远端沙箱策略本身也会剥离 `additionalWritableRoots`）；`allow`/`deny`/`ask` 命令与路径规则仍在 Host 侧执行。
 4. **路径匹配是词法匹配**：文件 `allow`/`deny`/`ask` 路径基于参数路径解析（不解析目标文件的符号链接，因为新文件可能尚未创建）。符号链接绕过风险与常规权限规则一致，请避免用宽泛通配保护高价值目录。

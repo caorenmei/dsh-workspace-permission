@@ -12,7 +12,7 @@
 - **`allow` 中的命令规则（给子进程提权）**（如 `Bash(npm run build:*)`）：前台调用命中 `allow` 时，插件通过一个全局 `tools/execute` 监听器（不改工具注册项，对现有/新建 Agent 与热重载都立即生效）让子进程以 `allowTargetMode`（默认 `danger-full-access`）运行——不弹人工审批（`approval` 为 `ask` 或 `never` 均生效），且保留原生 job 注册、超时转后台、`job_output` 增量输出、`job_kill` 与取消清理语义（`ask` 下直接调用原生工具体并用一次性授权自动批准其内部提权审批、写 DSH 审批审计日志；`never` 下用 `ctx.jobs`+`ctx.shell` 实现等价 job 生命周期）。模型正常干净调用即可、无需手动传 `sandbox_permissions`。对模型显式传 `sandbox_permissions` 或后台任务等路径，仍保留原有语义与 `approval=ask` 提权自动批准兜底。命中口径与 `allowsEscalation` 简单字符串匹配一致：所有复合子段各自命中 `allow`、不碰 `deny`/`ask`、不含引号外 `>`/`<`（含 `2>&1`）或后台 `&`、无 `` ` ``/`$(`、引号闭合；`deny`/`ask` 始终优先。挂载状态与各 Agent 最近一次提权/回退原因可在 `/workspace-permission` 查看。
 - **`deny` / `ask`**：硬拒绝（`ctx.tools.guard`）与执行前询问（`tools/pre-execute`），优先级 **`deny` > `ask` > `allow`**。
 
-### 1. 配置文件示例（`<workspace>/.dsh/permission.json`）
+### 配置文件示例（`<workspace>/.dsh/permission.json`）
 
 `<workspace>` 指会话当前工作目录（与沙箱 `workspaceRoot` 同源，不是 Git 根目录）。**文件或 `.dsh` 目录不存在时，插件绝不会自动创建任何文件或目录**，仅按无规则生效运行（本插件对 `permission.json` 始终只读）。
 
@@ -33,9 +33,9 @@
 
 也兼容不带 `permissions` 外层的顶层写法，推荐使用上面的标准 `permissions` 外层。
 
-### 提示词快照（不注册任何技能）
+### 命令规则匹配与提示词快照
 
-插件不再内置或注册任何技能。系统提示词通过 `systemPrompt.section` 注入一段固定的权限列表说明（可由行配置 `promptHint: false` 关闭），并通过 `systemPrompt.context` 按当前工作区最新生效规则输出 `<dsh-workspace-permission-command-list>` 的 Markdown 完整快照（含 `## allow`、`## ask`、`## deny` 三节，条目为 `- tool | mode: command`）。每次模型请求前 DSH 会自动按内容去重：值不变不追加，值变在对话尾部追加新快照，压缩后若旧快照被折叠也会自动补发最新完整列表。命令匹配保持简单字符串匹配，并支持 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳剥壳后按内层命令匹配。
+命令匹配为简单字符串匹配，并支持 `cmd /c`、`bash -c`、`sh -c`、`pwsh -Command` 四种外壳剥壳后按内层命令匹配。系统提示词通过 `systemPrompt.section` 注入快照的格式与匹配规则说明（行配置 `promptHint: false` 可关闭这段静态说明），并通过 `systemPrompt.context` 按当前工作区生效规则输出 `<dsh-workspace-permission-command-list>` 的 Markdown 完整快照（`## allow`、`## ask`、`## deny` 三节，条目 `- tool | mode: command`）。DSH 自动按内容去重：规则不变不追加消息，变化时追加新快照，压缩折叠旧快照后自动补发最新列表。
 
 ### 权限文件本身的保护（内置规则，始终开启）
 
@@ -44,7 +44,7 @@
 - `approval=ask` 时弹人工确认；`approval=never` 时由 DSH 直接拒绝修改（fail-closed）。只读操作（`read`/`view`）和 `.dsh` 下其它文件不触发这条内置规则。
 - 边界：仅按精确路径拦截文件工具；`pwsh`/`bash` 里脚本间接写文件不在此精确识别范围内（可自行配 `Bash` 的 `deny`/`ask` 规则）。
 
-### 2. 核心规则要点
+### 核心规则要点
 
 - **`additionalDirectories` 环境变量（支持自定义 `${VAR}`）**：支持任意合法 `${变量名}`（如 `${SCCACHE_CACHE_DIR}`、`${USERPROFILE}`、`${TEMP}`），变量名须匹配 `[A-Za-z_][A-Za-z0-9_]*`，取 **DSH Host 进程 `process.env`**（`${USERPROFILE}` 为空时回退用户主目录）。只展开 `${...}` 花括号写法（`$HOME`/`%TEMP%` 不展开），单次非递归替换；Windows 下变量名大小写不敏感，POSIX 区分大小写。若某变量**未设置或为空串**，为避免拼出 `/cache` 这类根目录路径，该条目运行时会**暂时跳过并给警告（warning，格式仍算通过）**，环境补齐并重载后生效；若是 `${}`、`${1A}`、未闭合 `${FOO` 等**畸形占位符**，则判为**格式错误（error）**。路径开头还支持 `~`，相对路径相对会话 `<workspace>` 解析。注意：新设或修改系统环境变量后需重启 DSH Host 才会进入 Host `process.env`；终端 CLI 校验读的是运行 CLI 的那个终端环境。
 - **生效范围**：`additionalDirectories` 只在 **`workspace-write`** 下授予写权限；**`read-only` 下不授予写权限**。Windows 下授权同时作用于内置文件工具和（默认）该工作区所有会话的 `workspace-write` 沙箱子进程（共享 `workspaceWriteSid`，插件按引用计数管理撤销）。
@@ -52,7 +52,7 @@
 - **路径匹配**：`Read(...)` 对应读取工具，`Write(...)` 对应新建/写入，`Edit(...)` 对应修改（`apply_patch` 按 `Add File` / `Update`/`Delete`/`Move to` 分别归入 `write`/`edit` 组，**`Write` 和 `Edit` 规则严格分组互不交叉匹配**）。支持 `**`（跨目录）、`*`（单段内）、`?`、`~` 和相对路径；Windows 下忽略大小写。
 - **复合命令安全护栏**：命令在引号外拆分后，`deny` 任一段命中即拒（含提权调用，不弹审批直接拒绝）；`allow` 提权自动批准要求**所有**子段都命中 `allow` 且无 `deny`/`ask`，且**不含**反引号或 `$()` 命令替换、不含引号外重定向 `<`/`>` 或后台 `&`、引号闭合——任一不满足即交回正常人工审批，不自动批准。
 
-### 3. 命令：格式校验、状态查看、重载
+### 命令：验证、编辑、重载与状态查看
 
 在聊天输入框中运行（斜杠命令没有退出码，看首行 `✅` / `❌`）：
 
@@ -76,13 +76,13 @@ npm run validate -- "D:\path\to\workspace"
 - 终端命令**无参**时默认检查**终端当前工作目录**下的 `.dsh/permission.json`（不同于斜杠无参校验会话工作区），建议显式传路径。
 - **终端命令退出码**：`0` = 格式通过（可含警告）；`1` = 文件不存在、不可读或格式错误；`2` = 参数用法错误或尚未构建 `lib/`。CLI 使用默认 256 KiB 大小上限（自定义了行 `fileMaxBytes` 时以斜杠命令为准）。
 
-### 4. 错误（errors）与警告（warnings）怎么区分
+### 错误（errors）与警告（warnings）怎么区分
 
 - **`errors`（`ok: false` / 终端退出码 1，对应项运行时不生效）**：JSON 语法错误（附行列号）、根节点非对象、超文件大小上限、`permissions` 非对象、四个列表字段不是字符串数组、规则不是字符串/无括号/未知工具前缀（如 `WebFetch(*)`）/空括号/`:*` 空前缀/含 NUL；目录项为空串/含 NUL/含畸形 `${...}` 占位符（如 `${}`、`${1BAD}`、`${A-B}`、未闭合 `${FOO`）；以及**把 `"permissions"` 拼错成 `"permission"`**（少 `s` 判为错误，确保不会让你以为规则生效了）。
 - **`warnings`（不影响 `ok` 和退出码，但逐条列出）**：未识别的字段名、顶层字段被 `permissions` 内同名字段覆盖、`additionalDirectories` 目录当前不存在（建好后会在后续回合自动补授权）或位于工作区内冗余或命中 ACL 安全禁区（仅跳过子进程 ACL，文件工具仍可写）、当前会话为 `read-only` 或插件关了 `windowsAclGrants` 的提示。
 - **热更新 `last-good` 与磁盘校验的区别**：热更新时若 JSON 语法写坏，且本次运行此前加载过有效规则，运行中会话保留上一次有效规则防 ACL 抖动（若初次加载就是坏文件或此前不存在，则按空规则运行）；文件被删除回到无规则。两个 `validate` 校验入口始终读磁盘实时内容，因此永远反映文件当前的真实错误。
 
-### 5. Windows NTFS ACL 风险与停用行为（重要）
+### Windows NTFS ACL 风险与停用行为（重要）
 
 - Windows 上用官方 `AclWriteGrant` 给当前工作区受限令牌 SID 授权：与 DSH 自己给工作区授权同一实现，但会**在目录树上写入 Low 完整性标签**，首次大目录树会全树继承传播；撤销（引用归零、移除配置或停用插件）时官方 `revokeWrite` **不完全还原原 DACL**（如原 NULL DACL 会留下空 DACL）。
 - 安全禁区（只给文件工具授权、跳过子进程 ACL 并说明原因）：文件系统根目录、包含 `TEMP` 根或其本身、以及 `TEMP` 下 `dsh-*` 目录。不需要子进程 ACL 可设插件行配置 `windowsAclGrants: false`。
@@ -120,9 +120,14 @@ File: `<workspace>/.dsh/permission.json` where `<workspace>` is `ctx.workingDire
 - Rules use `Tool(pattern)` only (`Bash`, `Pwsh`/`PowerShell`, `Read`, `Write`, `Edit`). `Bash` matches `bash` + `pwsh` (`bashMatchesPwsh` default `true`). Command trailing `:*` is prefix match; `*` matches anything including spaces. Path rules support `**`, `*`, `?`, `~`, relative to `<workspace>`; **`Write` and `Edit` are distinct non-overlapping groups** (`write`→`Write`, `edit`→`Edit`, `str_replace_editor` mapped by command, `apply_patch` `Add File`→`Write` vs `Update/Delete/Move`→`Edit`; a patch with both needs both rules to auto-approve).
 - Compound command guardrails for `allow` escalation auto-approval: every quote-split segment must match `allow` and not `deny`/`ask`, and no backtick/`$(`, unbalanced quotes, empty segments, or unquoted `<`/`>`/`&` are allowed; otherwise `next()` defers to human prompt.
 
+### Command matching and prompt snapshot
+
+Command matching is simple string matching with unwrapping for the four wrapper prefixes `cmd /c`, `bash -c`, `sh -c`, `pwsh -Command` (up to two layers). A fixed guide to the snapshot format and matching rules is injected via `systemPrompt.section` (`promptHint: false` disables this static guide), while `systemPrompt.context` emits the complete Markdown snapshot `<dsh-workspace-permission-command-list>` (`## allow`, `## ask`, `## deny`, entries `- tool | mode: command`) from the session's currently effective rules. DSH deduplicates unchanged snapshots, appends a new complete snapshot on change, and re-emits after compaction shadows the previous snapshot.
+
 ### Commands
 
 - `/workspace-permission validate [path]` — read-only fresh disk validation; prints `✅` / `❌` summary plus all itemized errors and warnings (`Write` vs `Edit` groups noted), and an example JSON on errors or when all lists are empty. Optional `[path]` can be a `permission.json` file (quotes supported), a workspace directory (checks `<dir>/.dsh/permission.json`), or a `.dsh` directory (checks `<dir>/permission.json`, even if `.dsh` does not exist yet).
+- `/workspace-permission edit [instructions]` — with no argument, prints current file content and usage; with natural-language instructions, hands the edit request and current content to the model to edit via file tools (file writes still prompt for confirmation, followed by read-only validation).
 - `/workspace-permission` — status summary (diagnostics shown near the top, effective approval policy shown with source, per-directory grant/skip reasons, Windows ACL backend status).
 - `/workspace-permission reload` — immediate reload and grant refresh, with explicit header when errors were found or `last-good` is retained.
 
@@ -145,10 +150,6 @@ npm run validate -- "D:\path\to\workspace"   # from the plugin directory
 ### Windows ACL caveats & uninstall
 
 Windows `AclWriteGrant` writes a Low integrity label on target trees (first grant on large trees propagates inheritance); official `revokeWrite` does not fully restore a NULL DACL. ACL safety skips (file tools still get writable roots): filesystem root, `os.tmpdir()` itself or its ancestors, and `dsh-*` directories directly under `os.tmpdir()`. Refcounts are keyed by `(writeSid, canonicalDir)` so grants are only revoked when the last holder releases. Disabling/uninstalling the plugin releases all `registerWritableRoot` registrations, revokes its refcounted ACL grants, and closes watchers (leaving DSH's own workspace ACEs untouched). Only use broad rules in workspaces you trust.
-
-## Prompt snapshot (no bundled skills)
-
-The plugin no longer ships or registers any skills. A fixed rule-format guide is injected via `systemPrompt.section` (disabled by `promptHint: false`), and the current workspace's effective shell rules are injected as a complete Markdown snapshot `<dsh-workspace-permission-command-list>` (sections `## allow`, `## ask`, `## deny`) via `systemPrompt.context`. DSH deduplicates unchanged snapshots, appends only on change, and restores them after compaction. Command matching is simple string matching with unwrapping for the four wrapper prefixes `cmd /c`, `bash -c`, `sh -c`, `pwsh -Command`.
 
 ## Row configuration (`cordis.patch.yml`)
 

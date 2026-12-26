@@ -425,8 +425,7 @@ export class AllowedElevator {
       })
     }
 
-    const source = liveAgents ?? [...this.knownAgents.values()]
-    for (const a of source) pushAgent(a, true)
+    for (const a of liveAgents ?? [...this.knownAgents.values()]) pushAgent(a, true)
     if (!liveAgents) {
       for (const s of this.statsBySession.values()) {
         if (!seenSessions.has(s.sessionId)) {
@@ -465,6 +464,7 @@ export class AllowedElevator {
   ): void {
     const sessionId = exec.agent?.session.id
     if (!sessionId || !exec.agent) return
+    const now = Date.now()
     this.knownAgents.set(sessionId, exec.agent)
     let s = this.statsBySession.get(sessionId)
     if (!s) {
@@ -472,15 +472,67 @@ export class AllowedElevator {
         const oldest = this.statsBySession.keys().next().value
         if (oldest !== undefined) this.statsBySession.delete(oldest)
       }
-      s = { agentId: exec.agent.id ?? sessionId, sessionId, elevatedCount: 0, lastDecision: decision, lastReason: reason, lastTime: Date.now() }
+      s = { agentId: exec.agent.id ?? sessionId, sessionId, elevatedCount: 0, lastDecision: decision, lastReason: reason, lastTime: now }
       this.statsBySession.set(sessionId, s)
     }
     s.lastDecision = decision
     s.lastReason = reason
     s.lastTargetMode = targetMode
-    s.lastTime = Date.now()
+    s.lastTime = now
     s.lastError = error
     if (decision !== 'delegated') s.elevatedCount += 1
+  }
+
+  private evaluatePrecondition(exec: DispatchExecLike):
+    | { ok: true; targetMode: 'workspace-write' | 'danger-full-access'; standingPolicy: SandboxExecutionPolicyLike; shell: ShellServiceLike; args: Record<string, unknown> }
+    | { ok: false; reason: string; targetMode?: SandboxMode; error?: string } {
+    const options = this.deps.options
+    try {
+      if (!options.elevateAllowedCommands) return { ok: false, reason: 'feature disabled' }
+      if (exec.host !== undefined) return { ok: false, reason: 'remote exec host' }
+      const session = exec.agent?.session
+      if (!session) return { ok: false, reason: 'missing agent session' }
+      if (!isPlainObject(exec.arguments) || typeof exec.arguments.command !== 'string') {
+        return { ok: false, reason: 'invalid command arguments' }
+      }
+      if (typeof exec.definition?.execute !== 'function') {
+        return { ok: false, reason: 'tool definition unavailable' }
+      }
+      const args = exec.arguments
+      if (args.sandbox_permissions !== undefined) {
+        return { ok: false, reason: 'explicit sandbox_permissions from model' }
+      }
+      if (args.run_in_background === true) {
+        return { ok: false, reason: 'background job requested' }
+      }
+
+      const shell = this.deps.getShell()
+      if (!shell || readShellSandboxMode(shell) === undefined || typeof shell.resolve !== 'function') {
+        return { ok: false, reason: 'shell sandbox unavailable' }
+      }
+      const policyService = this.deps.getSandboxPolicy()
+      if (!policyService) return { ok: false, reason: 'sandbox policy unavailable' }
+      const standingPolicy = policyService.resolve({ session })
+      if (!standingPolicy) return { ok: false, reason: 'standing policy unavailable' }
+      if (!isStrictlyWider(options.allowTargetMode, standingPolicy.mode)) {
+        return {
+          ok: false,
+          reason: `target mode not wider than ${standingPolicy.mode}`,
+          targetMode: options.allowTargetMode,
+        }
+      }
+      const wsRoot = this.deps.getWorkspaceRoot(session)
+      const set = this.deps.store.getRulesSync(this.deps.getPermissionFile(wsRoot), wsRoot)
+      const targets = extractToolTargets(exec.name, args)
+      if (!targets || !allowsEscalation(set, targets)) {
+        return { ok: false, reason: 'not matched by allow (or hits deny/ask)' }
+      }
+      return { ok: true, targetMode: options.allowTargetMode, standingPolicy, shell, args }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      this.deps.logger.warn(`[workspace-permission] elevation precondition check failed: ${msg}`)
+      return { ok: false, reason: 'precondition evaluation error', error: msg }
+    }
   }
 
   private async handleToolsExecute(
@@ -490,81 +542,16 @@ export class AllowedElevator {
     if (exec.name !== 'bash' && exec.name !== 'pwsh') return next()
     if (this.disposed || !this.hookActive) return next()
 
-    // Preconditions: any failure returns delegate() reason BEFORE spawning anything.
-    let targetMode: 'workspace-write' | 'danger-full-access'
-    let standingPolicy: SandboxExecutionPolicyLike
-    let shell: ShellServiceLike
-    let args: Record<string, unknown>
-    try {
-      if (!this.deps.options.elevateAllowedCommands) {
-        this.recordDecision(exec, 'delegated', 'elevateAllowedCommands=false')
-        return next()
-      }
-      if (exec.host !== undefined) {
-        this.recordDecision(exec, 'delegated', 'remote exec.host')
-        return next()
-      }
-      if (!exec.agent?.session) {
-        this.recordDecision(exec, 'delegated', 'no agent/session')
-        return next()
-      }
-      if (!isPlainObject(exec.arguments) || typeof exec.arguments.command !== 'string') {
-        this.recordDecision(exec, 'delegated', 'invalid command args')
-        return next()
-      }
-      if (typeof exec.definition?.execute !== 'function') {
-        this.recordDecision(exec, 'delegated', 'tool definition unavailable')
-        return next()
-      }
-      args = exec.arguments
-      if (args.sandbox_permissions !== undefined) {
-        this.recordDecision(exec, 'delegated', 'explicit sandbox_permissions from model')
-        return next()
-      }
-      if (args.run_in_background === true) {
-        this.recordDecision(exec, 'delegated', 'run_in_background=true')
-        return next()
-      }
-
-      const sh = this.deps.getShell()
-      if (!sh || readShellSandboxMode(sh) === undefined || typeof sh.resolve !== 'function') {
-        this.recordDecision(exec, 'delegated', 'non-confining or unavailable shell')
-        return next()
-      }
-      shell = sh
-
-      const sp = this.deps.getSandboxPolicy()
-      if (!sp) {
-        this.recordDecision(exec, 'delegated', 'sandboxPolicy service unavailable')
-        return next()
-      }
-      const standing = sp.resolve({ session: exec.agent.session })
-      if (!standing) {
-        this.recordDecision(exec, 'delegated', 'standing sandbox policy unavailable')
-        return next()
-      }
-      standingPolicy = standing
-      if (!isStrictlyWider(this.deps.options.allowTargetMode, standingPolicy.mode)) {
-        this.recordDecision(exec, 'delegated', `target mode not wider than ${standingPolicy.mode}`, this.deps.options.allowTargetMode)
-        return next()
-      }
-
-      const wsRoot = this.deps.getWorkspaceRoot(exec.agent.session)
-      const set = this.deps.store.getRulesSync(this.deps.getPermissionFile(wsRoot), wsRoot)
-      const targets = extractToolTargets(exec.name, args)
-      if (!targets || !allowsEscalation(set, targets)) {
-        this.recordDecision(exec, 'delegated', 'command does not match allow cleanly (or hits deny/ask)')
-        return next()
-      }
-      targetMode = this.deps.options.allowTargetMode
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      this.recordDecision(exec, 'delegated', 'precondition evaluation error', undefined, msg)
-      this.deps.logger.warn(`[workspace-permission] elevation precondition check failed: ${msg}`)
+    const plan = this.evaluatePrecondition(exec)
+    if (!plan.ok) {
+      this.recordDecision(exec, 'delegated', plan.reason, plan.targetMode, plan.error)
       return next()
     }
+    const { args, shell, standingPolicy, targetMode } = plan
 
-    const effectiveApproval = this.effectiveApprovalPolicy(exec.agent.session)
+    const session = exec.agent?.session
+    if (!session) return next()
+    const effectiveApproval = this.effectiveApprovalPolicy(session)
     const approval = this.deps.getApproval()
     const canRunNativeWithApproval =
       effectiveApproval === 'ask' && approval !== undefined && typeof approval.request === 'function'
@@ -576,29 +563,24 @@ export class AllowedElevator {
         return { isError: false, content: [], value }
       } catch (error) {
         if (!isPreSpawnEscalationFailure(error)) {
-          const msg = error instanceof Error ? error.message : String(error)
-          // Do NOT re-run a command that already executed (or failed in tool body); let pipeline report it.
-          if (exec.signal?.aborted || (error && (error as { name?: string }).name === 'AbortError')) {
-            throw error
-          }
-          this.recordDecision(exec, 'delegated', 'native tool execution failed', targetMode, msg)
+          // Already started or failed in tool body: never re-run; pipeline reports the error.
           throw error
         }
         this.deps.logger.warn(
-          `[workspace-permission] native escalation was rejected/unavailable before spawn; falling back to direct job lifecycle for ${exec.callId}`,
+          `[workspace-permission] native escalation rejected or unavailable before spawn; using direct job lifecycle (${exec.callId})`,
         )
-        // Fall through to Path B (process was never spawned by native tool).
+        // Process has not been spawned yet (escalation is approved before spawn), safe to run directly.
       }
     }
 
     try {
       const value = await this.runViaShellJobs(exec, args, shell, standingPolicy, targetMode)
-      this.recordDecision(exec, 'elevated-shell-jobs', `shell+jobs lifecycle (approval=${effectiveApproval})`, targetMode)
+      this.recordDecision(exec, 'elevated-shell-jobs', `direct shell+jobs lifecycle (approval=${effectiveApproval})`, targetMode)
       return { isError: false, content: [], value }
     } catch (error) {
-      if (error && (error as { name?: string }).name === 'AbortError') throw error
+      if ((error as { name?: string } | null)?.name === 'AbortError') throw error
       const msg = error instanceof Error ? error.message : String(error)
-      this.recordDecision(exec, 'elevated-shell-jobs', 'shell+jobs lifecycle failed', targetMode, msg)
+      this.recordDecision(exec, 'elevated-shell-jobs', 'direct shell+jobs lifecycle failed', targetMode, msg)
       throw error
     }
   }

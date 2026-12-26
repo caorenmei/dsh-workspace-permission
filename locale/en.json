@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Workspace permissions",
-    "description": "Reads <workspace>/.dsh/permission.json (Claude Code-style allow/deny/ask/additionalDirectories). Never auto-creates permission.json; creating or modifying it via file tools always prompts the user (not bypassed by allow; rejected when approval=never). Foreground commands matching allow run in a directly elevated child process (supports unwrapping cmd /c, bash -c, sh -c, pwsh -Command); rules are injected as prompt snapshots that refresh after reload/compaction, and no skills are registered; additionalDirectories grant extra writes in workspace-write (Windows process ACL included by default; supports ${VAR} env vars like ${SCCACHE_CACHE_DIR} and ${USERPROFILE}; unset vars skip entry with warning). Use /workspace-permission validate, edit (hands to model), reload, or run with no args for status. read-only grants no writes. Disabling revokes this plugin's grants."
+    "description": "Reads <workspace>/.dsh/permission.json (allow/deny/ask/additionalDirectories). Rules and matching guide are injected as prompt snapshots maintained across reloads and compaction. Foreground commands matching allow run in a directly elevated child process (with cmd /c, bash -c, sh -c, pwsh -Command unwrapping), while deny/ask take precedence. additionalDirectories grant extra writes in workspace-write (Windows ACL and ${VAR} expansion included). Permission file edits always prompt for confirmation and the file is never auto-created. Commands: /workspace-permission validate, edit, reload, status."
   }
 }

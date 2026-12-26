@@ -67,7 +67,7 @@ function makeHarness(t, cfg = {}) {
     },
   }
 
-  // Simple controllable jobs mock for Path B unit cases
+  // Controllable jobs mock for direct shell+jobs lifecycle cases
   const defaultJobs = makeFakeJobs()
   const jobs = customJobs === undefined ? defaultJobs : customJobs
 
@@ -201,7 +201,7 @@ test('ask policy: allow match calls native definition.execute with sandbox_permi
   assert.equal(seenArgs.command, 'node build --prod')
   assert.equal(seenArgs.sandbox_permissions, 'danger-full-access')
   assert.equal(typeof seenArgs.justification, 'string')
-  assert.equal(h.shellCalls.length, 0, 'Path A reuses native tool body, not direct shell')
+  assert.equal(h.shellCalls.length, 0, 'native tool body is reused instead of direct shell')
 
   // Grant must be removed after call settles: a fresh approval with same callId cannot ride on it
   // (pending entry still exists with sandboxPermissions undefined).
@@ -267,13 +267,13 @@ test('never policy jobs promotion, cancel/abort, and no-jobs fallback preserve l
   assert.equal(hRef.shellCalls[0].onExpiry, undefined)
 })
 
-test('Path A pre-spawn escalation rejection falls back to Path B, while ordinary tool errors are NOT re-run', async t => {
+test('native pre-spawn escalation rejection falls back to direct job lifecycle, while ordinary tool errors are NOT re-run', async t => {
   const hRej = makeHarness(t, { approvalPolicy: 'ask' })
   const rRej = await hRej.invoke('pwsh', { command: 'node build', description: 'b' }, {
     nativeExecute: async () => { throw Object.assign(new Error('rejected'), { code: 'SANDBOX_ESCALATION_REJECTED' }) },
   })
   assert.equal(rRej.out.isError, false)
-  assert.equal(hRej.shellCalls.length, 1, 'fell back to Path B once')
+  assert.equal(hRej.shellCalls.length, 1, 'fell back to direct job lifecycle once')
   assert.equal(hRej.shellCalls[0].sandboxPolicy.mode, 'danger-full-access')
 
   const hErr = makeHarness(t, { approvalPolicy: 'ask' })
@@ -292,12 +292,12 @@ test('all fallback conditions delegate via next() and record exact fallback reas
   })
 
   const fallbackCases = [
-    ['pwsh', { command: 'npm test', description: 'x' }, {}, 'command does not match allow'],
-    ['pwsh', { command: 'echo ask', description: 'x' }, {}, 'command does not match allow'],
-    ['pwsh', { command: 'node build 2>&1', description: 'x' }, {}, 'command does not match allow'],
+    ['pwsh', { command: 'npm test', description: 'x' }, {}, 'not matched by allow'],
+    ['pwsh', { command: 'echo ask', description: 'x' }, {}, 'not matched by allow'],
+    ['pwsh', { command: 'node build 2>&1', description: 'x' }, {}, 'not matched by allow'],
     ['pwsh', { command: 'node build', sandbox_permissions: 'danger-full-access', justification: 'j', description: 'x' }, {}, 'explicit sandbox_permissions'],
-    ['pwsh', { command: 'node build', run_in_background: true, description: 'x' }, {}, 'run_in_background=true'],
-    ['pwsh', { command: 'node build', description: 'x' }, { host: { id: 'remote-1' } }, 'remote exec.host'],
+    ['pwsh', { command: 'node build', run_in_background: true, description: 'x' }, {}, 'background job'],
+    ['pwsh', { command: 'node build', description: 'x' }, { host: { id: 'remote-1' } }, 'remote exec host'],
   ]
   for (const [toolName, args, opts, reasonFragment] of fallbackCases) {
     const r = await h.invoke(toolName, args, opts)
